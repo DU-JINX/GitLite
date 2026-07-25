@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+dist/
+*.xcuserstate
+audits/
+design-qa*
+qa-*.png
+qa-*.jpg
+qa-*.jpeg

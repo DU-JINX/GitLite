@@ -1,0 +1,305 @@
+import Foundation
+import SwiftUI
+
+/// 表示应用支持的界面主题。
+enum ThemeMode: String, CaseIterable, Identifiable {
+    case dark
+    case light
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dark:
+            return "黑色"
+        case .light:
+            return "白色"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .dark:
+            return "moon.fill"
+        case .light:
+            return "sun.max.fill"
+        }
+    }
+
+    var colorScheme: ColorScheme {
+        switch self {
+        case .dark:
+            return .dark
+        case .light:
+            return .light
+        }
+    }
+}
+
+/// 表示主工作区当前打开的功能页。
+enum WorkspaceTab: String, CaseIterable, Identifiable {
+    case log
+    case changes
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .log:
+            return "日志"
+        case .changes:
+            return "变更"
+        }
+    }
+}
+
+/// 表示 IDEA 风格日志的日期筛选范围。
+enum GitLogDateFilter: String, CaseIterable, Identifiable {
+    case all
+    case today
+    case week
+    case month
+    case year
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all:
+            return "所有日期"
+        case .today:
+            return "今天"
+        case .week:
+            return "最近 7 天"
+        case .month:
+            return "最近 30 天"
+        case .year:
+            return "最近一年"
+        }
+    }
+
+    /// 计算当前筛选对应的最早提交时间。
+    ///
+    /// - Parameter now: 作为计算基准的当前时间。
+    /// - Returns: 全部日期返回空，其余范围返回起始时间。
+    func cutoffDate(relativeTo now: Date = Date()) -> Date? {
+        let calendar = Calendar.current
+        switch self {
+        case .all:
+            return nil
+        case .today:
+            return calendar.startOfDay(for: now)
+        case .week:
+            return calendar.date(byAdding: .day, value: -7, to: now)
+        case .month:
+            return calendar.date(byAdding: .day, value: -30, to: now)
+        case .year:
+            return calendar.date(byAdding: .year, value: -1, to: now)
+        }
+    }
+}
+
+/// 表示日志表格的时间排序方向。
+enum GitLogSortOrder: String, CaseIterable, Identifiable {
+    case newestFirst
+    case oldestFirst
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .newestFirst:
+            return "最新在前"
+        case .oldestFirst:
+            return "最早在前"
+        }
+    }
+}
+
+/// 表示 Git 仓库的轻量概要信息。
+struct RepositorySummary: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let path: String
+    let currentBranch: String
+    let upstream: String?
+    let ahead: Int
+    let behind: Int
+    let changedFiles: Int
+    let isDetached: Bool
+
+    var syncLabel: String {
+        if ahead == 0 && behind == 0 {
+            return upstream == nil ? "无上游" : "已同步"
+        }
+        if ahead > 0 && behind > 0 {
+            return "↑ \(ahead)  ↓ \(behind)"
+        }
+        if ahead > 0 {
+            return "↑ \(ahead)"
+        }
+        return "↓ \(behind)"
+    }
+}
+
+/// 表示本地或远程分支。
+struct GitBranch: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let isCurrent: Bool
+    let isRemote: Bool
+    let upstream: String?
+    let ahead: Int
+    let behind: Int
+
+    var statusText: String {
+        guard !isRemote else {
+            return "远程"
+        }
+        guard upstream != nil else {
+            return "无上游"
+        }
+        if ahead == 0 && behind == 0 {
+            return "已同步"
+        }
+        if ahead > 0 && behind > 0 {
+            return "↑ \(ahead)  ↓ \(behind)"
+        }
+        if ahead > 0 {
+            return "↑ \(ahead)"
+        }
+        return "↓ \(behind)"
+    }
+}
+
+/// 表示分支与当前工作树之间的只读 Diff 结果。
+struct GitBranchComparison: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let content: String
+    let isLoading: Bool
+}
+
+/// 表示仓库中的 Git 标签。
+struct GitTag: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let targetHash: String
+}
+
+/// 表示一条 Git 提交记录。
+struct GitCommit: Identifiable, Hashable, Sendable {
+    let id: String
+    let shortHash: String
+    let parentHashes: [String]
+    let author: String
+    let authoredAt: Date?
+    let decorations: [String]
+    let subject: String
+}
+
+/// 表示工作区中的一个文件变更。
+struct WorkingTreeChange: Identifiable, Hashable, Sendable {
+    let id: String
+    let path: String
+    let indexStatus: Character
+    let workTreeStatus: Character
+    let originalPath: String?
+
+    var hasStagedChanges: Bool {
+        indexStatus != " " && indexStatus != "?" && indexStatus != "!"
+    }
+
+    var hasUnstagedChanges: Bool {
+        workTreeStatus != " " && workTreeStatus != "?" && workTreeStatus != "!"
+    }
+
+    var isStaged: Bool {
+        hasStagedChanges
+    }
+
+    var isUntracked: Bool {
+        indexStatus == "?" && workTreeStatus == "?"
+    }
+
+    var isIgnored: Bool {
+        indexStatus == "!" && workTreeStatus == "!"
+    }
+
+    var statusText: String {
+        if isIgnored {
+            return "已忽略"
+        }
+        if isUntracked {
+            return "未跟踪"
+        }
+        if indexStatus == "A" {
+            return "新增"
+        }
+        if indexStatus == "D" || workTreeStatus == "D" {
+            return "删除"
+        }
+        if indexStatus == "R" || workTreeStatus == "R" {
+            return "重命名"
+        }
+        if isStaged && workTreeStatus != " " {
+            return "已暂存 · 有修改"
+        }
+        return isStaged ? "已暂存" : "已修改"
+    }
+}
+
+/// 表示同一文件需要查看的 Git Diff 范围。
+enum ChangeDiffScope: String, Sendable {
+    case staged
+    case unstaged
+}
+
+/// 表示所选仓库的完整详情。
+struct RepositoryDetails: Sendable {
+    let localBranches: [GitBranch]
+    let remoteBranches: [GitBranch]
+    let myBranchIDs: Set<String>
+    let tags: [GitTag]
+    let commits: [GitCommit]
+    let headReachableCommitIDs: Set<String>
+    let changes: [WorkingTreeChange]
+    let authorName: String?
+    let authorEmail: String?
+}
+
+/// 表示一次 Git 命令的执行结果。
+struct GitCommandResult: Sendable {
+    let command: String
+    let standardOutput: String
+    let standardError: String
+    let exitCode: Int32
+
+    var displayOutput: String {
+        let combined = [standardOutput, standardError]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n")
+        return combined.isEmpty ? "命令执行完成，没有输出。" : combined
+    }
+}
+
+/// 定义 GitLite 可展示的错误。
+enum GitLiteError: LocalizedError {
+    case invalidWorkspace(String)
+    case invalidRepository(String)
+    case invalidCommand(String)
+    case commandFailed(command: String, message: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidWorkspace(let path):
+            return "无法读取工作区：\(path)"
+        case .invalidRepository(let path):
+            return "不是有效的 Git 仓库：\(path)"
+        case .invalidCommand(let message):
+            return "Git 命令格式错误：\(message)"
+        case .commandFailed(let command, let message):
+            return "\(command) 执行失败：\(message)"
+        }
+    }
+}

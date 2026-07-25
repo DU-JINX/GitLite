@@ -1,0 +1,1476 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+/// 管理 GitLite 的工作区状态与所有用户操作。
+@MainActor
+final class AppViewModel: ObservableObject {
+    @Published private(set) var repositories: [RepositorySummary] = []
+    @Published private(set) var details: RepositoryDetails?
+    @Published private(set) var selectedRepositoryID: String?
+    @Published private(set) var selectedChangeID: String?
+    @Published private(set) var selectedChangeDiffScope: ChangeDiffScope = .unstaged
+    @Published private(set) var selectedBranchID: String?
+    @Published private(set) var selectedCommitID: String?
+    @Published private(set) var selectedDiff = ""
+    @Published private(set) var favoriteRepositoryIDs: Set<String>
+    @Published private(set) var favoriteBranchIDs: Set<String>
+    @Published private(set) var repositoryKeywords: [String: String]
+    @Published private(set) var isScanning = false
+    @Published private(set) var isLoadingDetails = false
+    @Published private(set) var isLoadingLog = false
+    @Published private(set) var isRunningCommand = false
+    @Published private(set) var showIgnoredChanges = false
+    @Published var activeTab: WorkspaceTab = .log
+    @Published var repositorySearch = ""
+    @Published var branchSearch = ""
+    @Published var commitSearch = ""
+    @Published var logReferenceFilter: String?
+    @Published var logAuthorFilter: String?
+    @Published var logDateFilter: GitLogDateFilter = .all
+    @Published var logPathFilter = ""
+    @Published var logRegexEnabled = false
+    @Published var logCaseSensitive = false
+    @Published var logSortOrder: GitLogSortOrder = .newestFirst
+    @Published var changeSearch = ""
+    @Published var commitMessage = ""
+    @Published var branchComparison: GitBranchComparison?
+    @Published var errorMessage: String?
+    @Published var successMessage: String?
+    @Published var themeMode: ThemeMode {
+        didSet {
+            defaults.set(themeMode.rawValue, forKey: Keys.themeMode)
+        }
+    }
+    @Published var backgroundPath: String {
+        didSet {
+            defaults.set(backgroundPath, forKey: Keys.backgroundPath)
+        }
+    }
+    @Published private(set) var backgroundImage: NSImage?
+    @Published var backgroundOpacity: Double {
+        didSet {
+            defaults.set(backgroundOpacity, forKey: Keys.backgroundOpacity)
+        }
+    }
+    @Published var backgroundBlur: Double {
+        didSet {
+            defaults.set(backgroundBlur, forKey: Keys.backgroundBlur)
+        }
+    }
+
+    private enum Keys {
+        static let workspacePath = "workspacePath"
+        static let selectedRepositoryPath = "selectedRepositoryPath"
+        static let themeMode = "themeMode"
+        static let backgroundPath = "backgroundPath"
+        static let backgroundOpacity = "backgroundOpacity"
+        static let backgroundBlur = "backgroundBlur"
+        static let favoriteRepositoryIDs = "favoriteRepositoryIDs"
+        static let favoriteBranchIDs = "favoriteBranchIDs"
+        static let repositoryKeywords = "repositoryKeywords"
+    }
+
+    private let defaults: UserDefaults
+    private let gitService = GitService()
+    private let workspaceScanner = WorkspaceScanner()
+    private var detailsTask: Task<Void, Never>?
+
+    /// 创建应用状态并加载持久化外观设置。
+    ///
+    /// - Parameter defaults: 用于保存工作区与外观配置的用户默认值。
+    /// - Returns: 已初始化的应用状态对象。
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.favoriteRepositoryIDs = Set(
+            defaults.stringArray(forKey: Keys.favoriteRepositoryIDs) ?? []
+        )
+        self.favoriteBranchIDs = Set(
+            defaults.stringArray(forKey: Keys.favoriteBranchIDs) ?? []
+        )
+        self.repositoryKeywords = defaults.dictionary(
+            forKey: Keys.repositoryKeywords
+        ) as? [String: String] ?? [:]
+        let storedTheme = defaults.string(forKey: Keys.themeMode) ?? ThemeMode.dark.rawValue
+        self.themeMode = ThemeMode(rawValue: storedTheme) ?? .dark
+        let storedBackgroundPath = defaults.string(forKey: Keys.backgroundPath) ?? ""
+        let storedBackgroundImage = NSImage(contentsOfFile: storedBackgroundPath)
+        self.backgroundPath = storedBackgroundPath
+        self.backgroundImage = storedBackgroundImage
+        let storedOpacity = defaults.object(forKey: Keys.backgroundOpacity) as? Double
+        self.backgroundOpacity = min(max(storedOpacity ?? 0.72, 0.20), 1)
+        let storedBlur = defaults.object(forKey: Keys.backgroundBlur) as? Double
+        self.backgroundBlur = min(max(storedBlur ?? 2, 0), 16)
+    }
+
+    var workspacePath: String {
+        defaults.string(forKey: Keys.workspacePath) ?? ""
+    }
+
+    /// 当前是否存在可正常渲染的自定义背景。
+    var hasCustomBackground: Bool {
+        backgroundImage != nil
+    }
+
+    var selectedRepository: RepositorySummary? {
+        repositories.first { $0.id == selectedRepositoryID }
+    }
+
+    var selectedChange: WorkingTreeChange? {
+        details?.changes.first { $0.id == selectedChangeID }
+    }
+
+    var selectedBranch: GitBranch? {
+        let branches = (details?.localBranches ?? []) + (details?.remoteBranches ?? [])
+        return branches.first { $0.id == selectedBranchID }
+    }
+
+    var selectedCommit: GitCommit? {
+        details?.commits.first { $0.id == selectedCommitID }
+    }
+
+    var filteredRepositories: [RepositorySummary] {
+        guard !repositorySearch.isEmpty else {
+            return repositories
+        }
+        return repositories.filter {
+            $0.name.localizedCaseInsensitiveContains(repositorySearch)
+                || $0.path.localizedCaseInsensitiveContains(repositorySearch)
+        }
+    }
+
+    var filteredFavoriteRepositories: [RepositorySummary] {
+        filteredRepositories.filter { favoriteRepositoryIDs.contains($0.id) }
+    }
+
+    var filteredUnfavoriteRepositories: [RepositorySummary] {
+        filteredRepositories.filter { !favoriteRepositoryIDs.contains($0.id) }
+    }
+
+    var filteredLocalBranches: [GitBranch] {
+        filterBranches(details?.localBranches ?? [])
+    }
+
+    var filteredRemoteBranches: [GitBranch] {
+        filterBranches(details?.remoteBranches ?? [])
+    }
+
+    var filteredTags: [GitTag] {
+        guard !branchSearch.isEmpty else {
+            return details?.tags ?? []
+        }
+        return (details?.tags ?? []).filter {
+            $0.name.localizedCaseInsensitiveContains(branchSearch)
+        }
+    }
+
+    var logAuthors: [String] {
+        Array(Set(details?.commits.map(\.author) ?? [])).sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+    }
+
+    var commitSearchError: String? {
+        guard logRegexEnabled, !commitSearch.isEmpty else {
+            return nil
+        }
+        do {
+            _ = try NSRegularExpression(
+                pattern: commitSearch,
+                options: logCaseSensitive ? [] : [.caseInsensitive]
+            )
+            return nil
+        } catch {
+            return "正则表达式无效"
+        }
+    }
+
+    var filteredCommits: [GitCommit] {
+        var commits = details?.commits ?? []
+        if let logAuthorFilter {
+            commits = commits.filter { $0.author == logAuthorFilter }
+        }
+        if let cutoffDate = logDateFilter.cutoffDate() {
+            commits = commits.filter {
+                guard let authoredAt = $0.authoredAt else {
+                    return false
+                }
+                return authoredAt >= cutoffDate
+            }
+        }
+        if !commitSearch.isEmpty {
+            if logRegexEnabled {
+                guard let expression = try? NSRegularExpression(
+                    pattern: commitSearch,
+                    options: logCaseSensitive ? [] : [.caseInsensitive]
+                ) else {
+                    return []
+                }
+                commits = commits.filter {
+                    let content = commitSearchContent(for: $0)
+                    let range = NSRange(content.startIndex..., in: content)
+                    return expression.firstMatch(in: content, range: range) != nil
+                }
+            } else {
+                commits = commits.filter {
+                    let content = commitSearchContent(for: $0)
+                    if logCaseSensitive {
+                        return content.contains(commitSearch)
+                    }
+                    return content.localizedCaseInsensitiveContains(commitSearch)
+                }
+            }
+        }
+        if logSortOrder == .oldestFirst {
+            commits.reverse()
+        }
+        return commits
+    }
+
+    var filteredChanges: [WorkingTreeChange] {
+        guard !changeSearch.isEmpty else {
+            return details?.changes ?? []
+        }
+        return (details?.changes ?? []).filter {
+            $0.path.localizedCaseInsensitiveContains(changeSearch)
+                || $0.statusText.localizedCaseInsensitiveContains(changeSearch)
+        }
+    }
+
+    /// 在首次显示时恢复上次工作区。
+    ///
+    /// - Returns: 无返回值；有保存路径时自动扫描。
+    func restoreWorkspaceIfAvailable() {
+        guard repositories.isEmpty, !workspacePath.isEmpty else {
+            return
+        }
+        Task {
+            await loadWorkspace(path: workspacePath)
+        }
+    }
+
+    /// 打开目录选择器并加载用户选择的工作区。
+    ///
+    /// - Returns: 无返回值；取消选择时保持现状。
+    func chooseWorkspace() {
+        let panel = NSOpenPanel()
+        panel.title = "选择包含 Git 项目的文件夹"
+        panel.prompt = "选择文件夹"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        if !workspacePath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: workspacePath)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        Task {
+            await loadWorkspace(path: url.path)
+        }
+    }
+
+    /// 打开图片选择器并保存自定义背景。
+    ///
+    /// - Returns: 无返回值；取消选择时保持现状。
+    func chooseBackground() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 GitLite 背景图"
+        panel.prompt = "使用此图片"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        guard let image = NSImage(contentsOf: url) else {
+            errorMessage = "无法读取所选图片。"
+            return
+        }
+        backgroundImage = image
+        backgroundPath = url.path
+        backgroundOpacity = max(backgroundOpacity, 0.72)
+        successMessage = "背景图片已更新。"
+    }
+
+    /// 清除自定义背景。
+    ///
+    /// - Returns: 无返回值。
+    func clearBackground() {
+        backgroundImage = nil
+        backgroundPath = ""
+        successMessage = "已恢复纯色背景。"
+    }
+
+    /// 加载指定工作区中的全部仓库。
+    ///
+    /// - Parameter path: 工作区绝对路径。
+    /// - Returns: 无返回值；状态通过发布属性更新。
+    func loadWorkspace(path: String) async {
+        // 1. 切换到扫描状态并清理旧提示。
+        isScanning = true
+        errorMessage = nil
+        successMessage = nil
+        let previousSelection = defaults.string(forKey: Keys.selectedRepositoryPath)
+
+        do {
+            // 2. 扫描真实仓库并保存工作区路径。
+            let foundRepositories = try await workspaceScanner.scan(
+                workspaceURL: URL(fileURLWithPath: path)
+            )
+            repositories = foundRepositories
+            defaults.set(path, forKey: Keys.workspacePath)
+
+            // 3. 优先恢复上次仓库，否则选择第一个仓库。
+            let nextSelection = foundRepositories.first(where: { $0.id == previousSelection })
+                ?? foundRepositories.first(where: { favoriteRepositoryIDs.contains($0.id) })
+                ?? foundRepositories.first
+            selectedRepositoryID = nextSelection?.id
+            defaults.set(nextSelection?.id, forKey: Keys.selectedRepositoryPath)
+
+            // 4. 加载所选仓库详情或呈现真实空状态。
+            if let nextSelection {
+                await loadDetails(for: nextSelection)
+            } else {
+                details = nil
+                selectedChangeID = nil
+                selectedDiff = ""
+            }
+        } catch {
+            repositories = []
+            details = nil
+            errorMessage = error.localizedDescription
+        }
+        isScanning = false
+    }
+
+    /// 刷新当前工作区。
+    ///
+    /// - Returns: 无返回值。
+    func refreshWorkspace() {
+        guard !workspacePath.isEmpty else {
+            return
+        }
+        Task {
+            await loadWorkspace(path: workspacePath)
+        }
+    }
+
+    /// 选择一个仓库并读取详情。
+    ///
+    /// - Parameter repository: 用户点击的仓库概要。
+    /// - Returns: 无返回值。
+    func selectRepository(_ repository: RepositorySummary) {
+        guard repository.id != selectedRepositoryID || details == nil else {
+            return
+        }
+        resetLogFilters()
+        selectedRepositoryID = repository.id
+        defaults.set(repository.id, forKey: Keys.selectedRepositoryPath)
+        detailsTask?.cancel()
+        detailsTask = Task {
+            await loadDetails(for: repository)
+        }
+    }
+
+    /// 判断仓库是否已收藏。
+    ///
+    /// - Parameter repository: 需要检查的仓库。
+    /// - Returns: 仓库已收藏时返回 `true`。
+    func isFavorite(_ repository: RepositorySummary) -> Bool {
+        favoriteRepositoryIDs.contains(repository.id)
+    }
+
+    /// 切换仓库收藏状态并持久化。
+    ///
+    /// - Parameter repository: 需要收藏或取消收藏的仓库。
+    /// - Returns: 无返回值。
+    func toggleFavorite(_ repository: RepositorySummary) {
+        if favoriteRepositoryIDs.contains(repository.id) {
+            favoriteRepositoryIDs.remove(repository.id)
+        } else {
+            favoriteRepositoryIDs.insert(repository.id)
+        }
+        defaults.set(Array(favoriteRepositoryIDs).sorted(), forKey: Keys.favoriteRepositoryIDs)
+    }
+
+    /// 读取仓库由用户设置的窄栏关键字。
+    ///
+    /// - Parameter repository: 需要读取关键字的仓库。
+    /// - Returns: 已保存的关键字；未自定义时返回 `nil`。
+    func customKeyword(for repository: RepositorySummary) -> String? {
+        repositoryKeywords[repository.id]
+    }
+
+    /// 保存或清除仓库窄栏关键字。
+    ///
+    /// - Parameters:
+    ///   - keyword: 用户输入的关键字；空字符串表示恢复自动关键字。
+    ///   - repository: 需要更新关键字的仓库。
+    /// - Returns: 无返回值。
+    func setCustomKeyword(
+        _ keyword: String,
+        for repository: RepositorySummary
+    ) {
+        let normalizedKeyword = String(
+            keyword
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(4)
+        )
+        if normalizedKeyword.isEmpty {
+            repositoryKeywords.removeValue(forKey: repository.id)
+        } else {
+            repositoryKeywords[repository.id] = normalizedKeyword
+        }
+        defaults.set(repositoryKeywords, forKey: Keys.repositoryKeywords)
+    }
+
+    /// 选择分支供 IDEA 风格工具栏和右键操作使用。
+    ///
+    /// - Parameter branch: 用户单击的本地或远程分支。
+    /// - Returns: 无返回值；不会切换工作区分支。
+    func selectBranch(_ branch: GitBranch) {
+        selectedBranchID = branch.id
+    }
+
+    /// 判断当前仓库中的分支是否已收藏。
+    ///
+    /// - Parameter branch: 需要检查的分支。
+    /// - Returns: 分支已收藏时返回 `true`。
+    func isFavorite(_ branch: GitBranch) -> Bool {
+        guard let repository = selectedRepository else {
+            return false
+        }
+        return favoriteBranchIDs.contains(branchFavoriteKey(repository: repository, branch: branch))
+    }
+
+    /// 切换分支收藏状态并持久化。
+    ///
+    /// - Parameter branch: 需要收藏或取消收藏的分支。
+    /// - Returns: 无返回值。
+    func toggleFavorite(_ branch: GitBranch) {
+        guard let repository = selectedRepository else {
+            return
+        }
+        let key = branchFavoriteKey(repository: repository, branch: branch)
+        if favoriteBranchIDs.contains(key) {
+            favoriteBranchIDs.remove(key)
+        } else {
+            favoriteBranchIDs.insert(key)
+        }
+        defaults.set(Array(favoriteBranchIDs).sorted(), forKey: Keys.favoriteBranchIDs)
+    }
+
+    /// 选择提交日志的引用范围并重新读取真实 Git 日志。
+    ///
+    /// - Parameter reference: 分支、标签、哈希或比较表达式；空表示全部引用。
+    /// - Returns: 无返回值。
+    func setLogReferenceFilter(_ reference: String?) {
+        logReferenceFilter = reference
+        reloadLog()
+    }
+
+    /// 应用仓库相对路径筛选并重新读取 Git 日志。
+    ///
+    /// - Parameter path: 仓库相对路径；空字符串表示全部路径。
+    /// - Returns: 无返回值。
+    func setLogPathFilter(_ path: String) {
+        logPathFilter = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        reloadLog()
+    }
+
+    /// 重新读取当前日志范围。
+    ///
+    /// - Returns: 无返回值。
+    func reloadLog() {
+        guard let repository = selectedRepository else {
+            return
+        }
+        Task {
+            await loadScopedLog(for: repository)
+        }
+    }
+
+    /// 选择一条提交记录。
+    ///
+    /// - Parameter commit: 用户单击的提交。
+    /// - Returns: 无返回值。
+    func selectCommit(_ commit: GitCommit) {
+        selectedCommitID = commit.id
+    }
+
+    /// 导航到指定哈希、分支或标签。
+    ///
+    /// - Parameter revision: Git 可解析的修订表达式。
+    /// - Returns: 无返回值。
+    func goToRevision(_ revision: String) {
+        let trimmed = revision.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let repository = selectedRepository else {
+            return
+        }
+        isLoadingLog = true
+        Task {
+            do {
+                let commits = try await gitService.readCommits(
+                    at: URL(fileURLWithPath: repository.path),
+                    reference: trimmed,
+                    path: nil,
+                    maxCount: 1
+                )
+                guard selectedRepositoryID == repository.id else {
+                    return
+                }
+                guard let commit = commits.first else {
+                    errorMessage = "未找到 \(trimmed)。"
+                    isLoadingLog = false
+                    return
+                }
+                replaceCommits(commits)
+                selectedCommitID = commit.id
+                successMessage = "已定位到 \(commit.shortHash)。"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isLoadingLog = false
+        }
+    }
+
+    /// 将日志定位到指定分支的 Head，同时尽量保留当前日志范围。
+    ///
+    /// - Parameter branch: 需要定位的本地或远程分支。
+    /// - Returns: 无返回值。
+    func navigateLogToBranchHead(_ branch: GitBranch) {
+        guard let repository = selectedRepository else {
+            return
+        }
+        activeTab = .log
+        isLoadingLog = true
+        Task {
+            do {
+                // 1. 读取真实分支 Head，并优先在当前日志数据中选中它。
+                let headCommits = try await gitService.readCommits(
+                    at: URL(fileURLWithPath: repository.path),
+                    reference: branch.name,
+                    path: nil,
+                    maxCount: 1
+                )
+                guard selectedRepositoryID == repository.id,
+                      let headCommit = headCommits.first else {
+                    isLoadingLog = false
+                    return
+                }
+                if details?.commits.contains(where: { $0.id == headCommit.id }) == true {
+                    selectedCommitID = headCommit.id
+                    isLoadingLog = false
+                    return
+                }
+
+                // 2. 当前日志不含该 Head 时，读取该分支历史并选中首条真实提交。
+                let branchCommits = try await gitService.readCommits(
+                    at: URL(fileURLWithPath: repository.path),
+                    reference: branch.name,
+                    path: nil,
+                    maxCount: 500
+                )
+                guard selectedRepositoryID == repository.id else {
+                    isLoadingLog = false
+                    return
+                }
+                logReferenceFilter = branch.name
+                replaceCommits(branchCommits)
+                selectedCommitID = headCommit.id
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isLoadingLog = false
+        }
+    }
+
+    /// 以当前分支和所选分支的对称差异展示比较日志。
+    ///
+    /// - Parameter branch: 需要与 HEAD 比较的分支。
+    /// - Returns: 无返回值。
+    func compareWithCurrent(_ branch: GitBranch) {
+        guard !branch.isCurrent else {
+            return
+        }
+        setLogReferenceFilter("HEAD...\(branch.name)")
+    }
+
+    /// 刷新当前仓库详情与概要。
+    ///
+    /// - Returns: 无返回值。
+    func refreshSelectedRepository() {
+        guard let repository = selectedRepository else {
+            return
+        }
+        Task {
+            await refresh(repository: repository)
+        }
+    }
+
+    /// 执行 Fetch。
+    ///
+    /// - Returns: 无返回值。
+    func fetchSelectedRepository() {
+        runAndRefresh(arguments: ["fetch", "--all", "--prune"])
+    }
+
+    /// 使用 rebase 拉取当前分支，避免自动产生合并提交。
+    ///
+    /// - Returns: 无返回值。
+    func pullSelectedRepository() {
+        runAndRefresh(arguments: ["pull", "--rebase", "--autostash"])
+    }
+
+    /// 推送当前分支；没有上游时自动设置 origin 上游。
+    ///
+    /// - Returns: 无返回值。
+    func pushSelectedRepository() {
+        guard let repository = selectedRepository else {
+            return
+        }
+        let arguments = repository.upstream == nil
+            ? ["push", "-u", "origin", repository.currentBranch]
+            : ["push"]
+        runAndRefresh(arguments: arguments)
+    }
+
+    /// 切换到指定本地分支。
+    ///
+    /// - Parameter branch: 目标本地分支。
+    /// - Returns: 无返回值。
+    func checkout(branch: GitBranch) {
+        guard !branch.isRemote, !branch.isCurrent else {
+            return
+        }
+        runAndRefresh(arguments: ["switch", branch.name])
+    }
+
+    /// 签出指定本地分支，并将其变基到操作前的当前分支。
+    ///
+    /// - Parameter branch: 需要签出并变基的本地分支。
+    /// - Returns: 无返回值。
+    func checkoutAndRebase(branch: GitBranch) {
+        guard !branch.isRemote,
+              !branch.isCurrent,
+              let currentBranch = selectedRepository?.currentBranch else {
+            return
+        }
+        runSequenceAndRefresh(
+            argumentsSequence: [
+                ["switch", branch.name],
+                ["rebase", currentBranch]
+            ]
+        )
+    }
+
+    /// 签出指定本地分支，并从其上游拉取最新提交。
+    ///
+    /// - Parameter branch: 需要签出并更新的本地分支。
+    /// - Returns: 无返回值。
+    func checkoutAndUpdate(branch: GitBranch) {
+        guard !branch.isRemote, !branch.isCurrent else {
+            return
+        }
+        runSequenceAndRefresh(
+            argumentsSequence: [
+                ["switch", branch.name],
+                ["pull", "--rebase", "--autostash"]
+            ]
+        )
+    }
+
+    /// 基于指定分支或当前 HEAD 新建并切换分支。
+    ///
+    /// - Parameters:
+    ///   - name: 新分支名称。
+    ///   - branch: 可选的起始分支；为空时使用当前 HEAD。
+    /// - Returns: 无返回值。
+    func createBranch(name: String, from branch: GitBranch? = nil) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "分支名称不能为空。"
+            return
+        }
+        var arguments = ["switch", "-c", trimmed]
+        if let branch {
+            arguments.append(branch.name)
+        }
+        runAndRefresh(arguments: arguments)
+    }
+
+    /// 重命名指定本地分支。
+    ///
+    /// - Parameters:
+    ///   - branch: 需要重命名的本地分支。
+    ///   - name: 新分支名称。
+    /// - Returns: 无返回值。
+    func rename(branch: GitBranch, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isRemote, !trimmed.isEmpty, trimmed != branch.name else {
+            return
+        }
+        let arguments = branch.isCurrent
+            ? ["branch", "-m", trimmed]
+            : ["branch", "-m", branch.name, trimmed]
+        runAndRefresh(arguments: arguments)
+    }
+
+    /// 将指定分支合并到当前分支。
+    ///
+    /// - Parameter branch: 需要合并的本地或远程分支。
+    /// - Returns: 无返回值。
+    func merge(branch: GitBranch) {
+        guard !branch.isCurrent else {
+            return
+        }
+        runAndRefresh(arguments: ["merge", "--no-edit", branch.name])
+    }
+
+    /// 将当前分支变基到指定分支。
+    ///
+    /// - Parameter branch: 变基目标分支。
+    /// - Returns: 无返回值。
+    func rebase(onto branch: GitBranch) {
+        guard !branch.isCurrent else {
+            return
+        }
+        runAndRefresh(arguments: ["rebase", branch.name])
+    }
+
+    /// 使用指定本地分支的上游引用更新该分支。
+    ///
+    /// - Parameter branch: 需要更新的本地分支。
+    /// - Returns: 无返回值。
+    func update(branch: GitBranch) {
+        guard !branch.isRemote else {
+            return
+        }
+        if branch.isCurrent {
+            pullSelectedRepository()
+            return
+        }
+        guard let upstream = branch.upstream,
+              let parts = remoteParts(reference: upstream) else {
+            errorMessage = "\(branch.name) 未设置上游分支。"
+            return
+        }
+        runAndRefresh(
+            arguments: [
+                "fetch",
+                parts.remote,
+                "\(parts.branch):\(branch.name)"
+            ]
+        )
+    }
+
+    /// 推送指定本地分支。
+    ///
+    /// - Parameter branch: 需要推送的本地分支。
+    /// - Returns: 无返回值。
+    func push(branch: GitBranch) {
+        guard !branch.isRemote else {
+            return
+        }
+        if branch.isCurrent {
+            pushSelectedRepository()
+            return
+        }
+        runAndRefresh(arguments: ["push", "origin", "\(branch.name):\(branch.name)"])
+    }
+
+    /// 获取指定本地分支对应的上游远程引用。
+    ///
+    /// - Parameter branch: 已配置上游的本地分支。
+    /// - Returns: 无返回值。
+    func fetchUpstream(for branch: GitBranch) {
+        guard !branch.isRemote,
+              let upstream = branch.upstream,
+              let parts = remoteParts(reference: upstream) else {
+            errorMessage = "\(branch.name) 未设置上游分支。"
+            return
+        }
+        runAndRefresh(arguments: ["fetch", parts.remote, parts.branch])
+    }
+
+    /// 在日志页比较本地分支与其上游分支。
+    ///
+    /// - Parameter branch: 已配置上游的本地分支。
+    /// - Returns: 无返回值。
+    func compareWithUpstream(_ branch: GitBranch) {
+        guard !branch.isRemote, let upstream = branch.upstream else {
+            return
+        }
+        activeTab = .log
+        setLogReferenceFilter("\(branch.name)...\(upstream)")
+    }
+
+    /// 读取指定分支与当前工作树之间的统一 Diff。
+    ///
+    /// - Parameter branch: 需要与工作树比较的本地分支。
+    /// - Returns: 无返回值；加载状态与结果写入 `branchComparison`。
+    func compareWithWorkingTree(_ branch: GitBranch) {
+        guard !branch.isRemote, let repository = selectedRepository else {
+            return
+        }
+        // 1. 立即打开只读结果窗口，并展示真实加载状态。
+        let comparisonID = "\(repository.id)|\(branch.id)"
+        let title = "\(branch.name) 与工作树的差异"
+        branchComparison = GitBranchComparison(
+            id: comparisonID,
+            title: title,
+            content: "正在读取 Diff…",
+            isLoading: true
+        )
+        Task {
+            do {
+                // 2. 使用 Git 生成分支提交与当前索引、工作树的完整差异。
+                let result = try await gitService.run(
+                    arguments: [
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-color",
+                        branch.name,
+                        "--"
+                    ],
+                    at: URL(fileURLWithPath: repository.path)
+                )
+                guard result.exitCode == 0 else {
+                    throw GitLiteError.commandFailed(
+                        command: result.command,
+                        message: result.standardError.isEmpty
+                            ? "退出码 \(result.exitCode)"
+                            : result.standardError
+                    )
+                }
+                guard selectedRepositoryID == repository.id else {
+                    return
+                }
+                // 3. 仅展示 Git 的真实输出；空输出明确表示没有差异。
+                branchComparison = GitBranchComparison(
+                    id: comparisonID,
+                    title: title,
+                    content: result.standardOutput.isEmpty
+                        ? "没有差异。"
+                        : result.standardOutput,
+                    isLoading: false
+                )
+            } catch {
+                // 4. 保留错误语义，不使用演示结果兜底。
+                branchComparison = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// 关闭分支与工作树的 Diff 结果窗口。
+    ///
+    /// - Returns: 无返回值。
+    func dismissBranchComparison() {
+        branchComparison = nil
+    }
+
+    /// 从指定分支创建新的 Git 工作树。
+    ///
+    /// - Parameters:
+    ///   - branch: 工作树的起始分支。
+    ///   - path: 新工作树的绝对目录。
+    ///   - newBranchName: 可选的新分支名；为空时直接检出起始分支。
+    /// - Returns: 无返回值。
+    func createWorktree(
+        from branch: GitBranch,
+        path: String,
+        newBranchName: String?
+    ) {
+        let normalizedPath = NSString(
+            string: path.trimmingCharacters(in: .whitespacesAndNewlines)
+        ).expandingTildeInPath
+        guard !branch.isRemote, !normalizedPath.isEmpty else {
+            errorMessage = "请选择工作树目录。"
+            return
+        }
+        guard normalizedPath.hasPrefix("/") else {
+            errorMessage = "工作树目录必须是绝对路径。"
+            return
+        }
+        var arguments = ["worktree", "add"]
+        if let newBranchName {
+            let normalizedBranchName = newBranchName.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            if !normalizedBranchName.isEmpty {
+                arguments += ["-b", normalizedBranchName]
+            }
+        }
+        arguments += [normalizedPath, branch.name]
+        runAndRefresh(arguments: arguments)
+    }
+
+    /// 将远程分支检出为同名本地跟踪分支。
+    ///
+    /// - Parameter branch: 需要检出的远程分支。
+    /// - Returns: 无返回值。
+    func checkoutTracking(branch: GitBranch) {
+        guard branch.isRemote, let parts = remoteParts(for: branch) else {
+            return
+        }
+        runAndRefresh(
+            arguments: ["switch", "--track", "-c", parts.branch, branch.name]
+        )
+    }
+
+    /// 获取指定远程分支的最新引用。
+    ///
+    /// - Parameter branch: 需要获取的远程分支。
+    /// - Returns: 无返回值。
+    func fetch(branch: GitBranch) {
+        guard branch.isRemote, let parts = remoteParts(for: branch) else {
+            return
+        }
+        runAndRefresh(arguments: ["fetch", parts.remote, parts.branch])
+    }
+
+    /// 删除指定远程分支。
+    ///
+    /// - Parameter branch: 需要删除的远程分支。
+    /// - Returns: 无返回值。
+    func deleteRemote(branch: GitBranch) {
+        guard branch.isRemote, let parts = remoteParts(for: branch) else {
+            return
+        }
+        runAndRefresh(arguments: ["push", parts.remote, "--delete", parts.branch])
+    }
+
+    /// 删除指定本地分支。
+    ///
+    /// - Parameter branch: 要删除的本地分支。
+    /// - Returns: 无返回值。
+    func delete(branch: GitBranch) {
+        guard !branch.isRemote, !branch.isCurrent else {
+            return
+        }
+        runAndRefresh(arguments: ["branch", "-d", branch.name])
+    }
+
+    /// 从指定提交创建并切换到新分支。
+    ///
+    /// - Parameters:
+    ///   - name: 新分支名称。
+    ///   - commit: 分支起点提交。
+    /// - Returns: 无返回值。
+    func createBranch(name: String, at commit: GitCommit) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "分支名称不能为空。"
+            return
+        }
+        runAndRefresh(arguments: ["switch", "-c", trimmed, commit.id])
+    }
+
+    /// 在指定提交创建标签。
+    ///
+    /// - Parameters:
+    ///   - name: 标签名称。
+    ///   - commit: 标签指向的提交。
+    /// - Returns: 无返回值。
+    func createTag(name: String, at commit: GitCommit) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "标签名称不能为空。"
+            return
+        }
+        runAndRefresh(arguments: ["tag", trimmed, commit.id])
+    }
+
+    /// 以分离 HEAD 方式检出指定提交。
+    ///
+    /// - Parameter commit: 需要检出的提交。
+    /// - Returns: 无返回值。
+    func checkout(commit: GitCommit) {
+        runAndRefresh(arguments: ["switch", "--detach", commit.id])
+    }
+
+    /// 将指定提交遴选到当前分支。
+    ///
+    /// - Parameter commit: 需要 cherry-pick 的提交。
+    /// - Returns: 无返回值。
+    func cherryPick(commit: GitCommit) {
+        runAndRefresh(arguments: ["cherry-pick", commit.id])
+    }
+
+    /// 通过新提交还原指定提交。
+    ///
+    /// - Parameter commit: 需要 revert 的提交。
+    /// - Returns: 无返回值。
+    func revert(commit: GitCommit) {
+        runAndRefresh(arguments: ["revert", "--no-edit", commit.id])
+    }
+
+    /// 选择变更文件并加载指定范围的 Diff。
+    ///
+    /// - Parameters:
+    ///   - change: 用户选择的文件变更。
+    ///   - scope: 可选 Diff 范围；为空时按文件状态自动选择。
+    /// - Returns: 无返回值。
+    func selectChange(
+        _ change: WorkingTreeChange,
+        scope: ChangeDiffScope? = nil
+    ) {
+        let nextScope = scope
+            ?? (change.hasStagedChanges && !change.hasUnstagedChanges ? .staged : .unstaged)
+        selectedChangeID = change.id
+        selectedChangeDiffScope = nextScope
+        selectedDiff = "正在读取 Diff…"
+        guard let repository = selectedRepository else {
+            return
+        }
+        Task {
+            do {
+                selectedDiff = try await gitService.readDiff(
+                    for: change,
+                    scope: nextScope,
+                    at: URL(fileURLWithPath: repository.path)
+                )
+            } catch {
+                selectedDiff = ""
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// 暂存指定文件。
+    ///
+    /// - Parameter change: 要加入暂存区的文件。
+    /// - Returns: 无返回值。
+    func stage(_ change: WorkingTreeChange) {
+        stage([change])
+    }
+
+    /// 暂存一组文件，忽略文件会使用 Git 的强制加入参数。
+    ///
+    /// - Parameter changes: 要加入暂存区的文件集合。
+    /// - Returns: 无返回值。
+    func stage(_ changes: [WorkingTreeChange]) {
+        let regularPaths = changes.filter { !$0.isIgnored }.map(\.path)
+        let ignoredPaths = changes.filter(\.isIgnored).map(\.path)
+        var sequence: [[String]] = []
+        if !regularPaths.isEmpty {
+            sequence.append(["add", "--"] + regularPaths)
+        }
+        if !ignoredPaths.isEmpty {
+            sequence.append(["add", "-f", "--"] + ignoredPaths)
+        }
+        runSequenceAndRefresh(argumentsSequence: sequence)
+    }
+
+    /// 从暂存区移除指定文件。
+    ///
+    /// - Parameter change: 要取消暂存的文件。
+    /// - Returns: 无返回值。
+    func unstage(_ change: WorkingTreeChange) {
+        unstage([change])
+    }
+
+    /// 从暂存区移除一组文件。
+    ///
+    /// - Parameter changes: 需要取消暂存的文件集合。
+    /// - Returns: 无返回值。
+    func unstage(_ changes: [WorkingTreeChange]) {
+        let paths = changes.filter(\.hasStagedChanges).map(\.path)
+        guard !paths.isEmpty else {
+            return
+        }
+        runAndRefresh(arguments: ["restore", "--staged", "--"] + paths)
+    }
+
+    /// 放弃指定文件的工作区修改。
+    ///
+    /// - Parameter change: 已由界面确认的文件变更。
+    /// - Returns: 无返回值。
+    func discard(_ change: WorkingTreeChange) {
+        let arguments = change.isUntracked
+            ? ["clean", "-f", "--", change.path]
+            : ["restore", "--worktree", "--", change.path]
+        runAndRefresh(arguments: arguments)
+    }
+
+    /// 暂存全部变更。
+    ///
+    /// - Returns: 无返回值。
+    func stageAll() {
+        runAndRefresh(arguments: ["add", "-A"])
+    }
+
+    /// 使用 Git stash 搁置当前仓库的已跟踪和未跟踪变更。
+    ///
+    /// - Returns: 无返回值。
+    func stashAllChanges() {
+        runAndRefresh(
+            arguments: ["stash", "push", "--include-untracked", "-m", "GitLite 搁置"]
+        )
+    }
+
+    /// 切换是否在 IDEA 变更树中显示忽略文件。
+    ///
+    /// - Parameter isVisible: 是否显示忽略文件。
+    /// - Returns: 无返回值；会重新读取当前仓库状态。
+    func setShowIgnoredChanges(_ isVisible: Bool) {
+        guard showIgnoredChanges != isVisible, let repository = selectedRepository else {
+            return
+        }
+        showIgnoredChanges = isVisible
+        Task {
+            await refresh(repository: repository)
+        }
+    }
+
+    /// 提交已暂存变更，并可选择修正提交或随后推送。
+    ///
+    /// - Parameters:
+    ///   - amend: 是否修正上一次提交。
+    ///   - pushAfter: 提交成功后是否立即推送当前分支。
+    /// - Returns: 无返回值；成功后清空提交信息。
+    func commitStagedChanges(
+        amend: Bool = false,
+        pushAfter: Bool = false
+    ) {
+        let message = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty || amend else {
+            errorMessage = "请输入提交信息。"
+            return
+        }
+        var commitArguments = ["commit"]
+        if amend {
+            commitArguments.append("--amend")
+        }
+        if message.isEmpty {
+            commitArguments.append("--no-edit")
+        } else {
+            commitArguments += ["-m", message]
+        }
+        guard pushAfter, let repository = selectedRepository else {
+            runAndRefresh(arguments: commitArguments) { [weak self] in
+                self?.commitMessage = ""
+            }
+            return
+        }
+        let pushArguments = repository.upstream == nil
+            ? ["push", "-u", "origin", repository.currentBranch]
+            : ["push"]
+        runSequenceAndRefresh(
+            argumentsSequence: [commitArguments, pushArguments]
+        ) { [weak self] in
+            self?.commitMessage = ""
+        }
+    }
+
+    /// 清除当前提示。
+    ///
+    /// - Returns: 无返回值。
+    func dismissNotices() {
+        errorMessage = nil
+        successMessage = nil
+    }
+
+    /// 生成提交搜索使用的统一文本。
+    ///
+    /// - Parameter commit: 需要参与搜索的提交。
+    /// - Returns: 主题、作者、哈希和引用装饰拼接后的文本。
+    private func commitSearchContent(for commit: GitCommit) -> String {
+        [
+            commit.subject,
+            commit.author,
+            commit.id,
+            commit.shortHash,
+            commit.decorations.joined(separator: " ")
+        ].joined(separator: "\n")
+    }
+
+    /// 生成仓库内唯一的分支收藏键。
+    ///
+    /// - Parameters:
+    ///   - repository: 分支所属仓库。
+    ///   - branch: 需要生成收藏键的分支。
+    /// - Returns: 可持久化的仓库与分支组合键。
+    private func branchFavoriteKey(
+        repository: RepositorySummary,
+        branch: GitBranch
+    ) -> String {
+        "\(repository.id)|\(branch.id)"
+    }
+
+    /// 重置 IDEA 日志的范围与内容筛选。
+    ///
+    /// - Returns: 无返回值。
+    private func resetLogFilters() {
+        logReferenceFilter = nil
+        logAuthorFilter = nil
+        logDateFilter = .all
+        logPathFilter = ""
+        commitSearch = ""
+        selectedBranchID = nil
+        selectedCommitID = nil
+    }
+
+    /// 读取当前引用和路径范围内的日志。
+    ///
+    /// - Parameter repository: 日志所属仓库。
+    /// - Returns: 无返回值；结果写入当前详情。
+    private func loadScopedLog(for repository: RepositorySummary) async {
+        isLoadingLog = true
+        do {
+            let commits = try await gitService.readCommits(
+                at: URL(fileURLWithPath: repository.path),
+                reference: logReferenceFilter,
+                path: logPathFilter.isEmpty ? nil : logPathFilter,
+                maxCount: 500
+            )
+            guard selectedRepositoryID == repository.id else {
+                isLoadingLog = false
+                return
+            }
+            replaceCommits(commits)
+            if let selectedCommitID,
+               commits.contains(where: { $0.id == selectedCommitID }) {
+                self.selectedCommitID = selectedCommitID
+            } else {
+                selectedCommitID = nil
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoadingLog = false
+    }
+
+    /// 在保留分支、标签和工作区变更的前提下替换日志记录。
+    ///
+    /// - Parameter commits: 新的日志提交列表。
+    /// - Returns: 无返回值。
+    private func replaceCommits(_ commits: [GitCommit]) {
+        guard let details else {
+            return
+        }
+        self.details = RepositoryDetails(
+            localBranches: details.localBranches,
+            remoteBranches: details.remoteBranches,
+            myBranchIDs: details.myBranchIDs,
+            tags: details.tags,
+            commits: commits,
+            headReachableCommitIDs: details.headReachableCommitIDs,
+            changes: details.changes,
+            authorName: details.authorName,
+            authorEmail: details.authorEmail
+        )
+    }
+
+    /// 过滤分支列表。
+    ///
+    /// - Parameter branches: 原始分支列表。
+    /// - Returns: 匹配当前搜索词的分支。
+    private func filterBranches(_ branches: [GitBranch]) -> [GitBranch] {
+        guard !branchSearch.isEmpty else {
+            return branches
+        }
+        return branches.filter {
+            $0.name.localizedCaseInsensitiveContains(branchSearch)
+                || ($0.upstream?.localizedCaseInsensitiveContains(branchSearch) ?? false)
+        }
+    }
+
+    /// 拆分远程分支的远程名与分支名。
+    ///
+    /// - Parameter branch: 名称格式为 `remote/branch` 的远程分支。
+    /// - Returns: 可用于 Git 参数的远程名和分支名；格式无效时返回空。
+    private func remoteParts(for branch: GitBranch) -> (remote: String, branch: String)? {
+        remoteParts(reference: branch.name)
+    }
+
+    /// 拆分远程引用中的远程名和分支名。
+    ///
+    /// - Parameter reference: 名称格式为 `remote/branch` 的远程引用。
+    /// - Returns: 可用于 Git 参数的远程名和分支名；格式无效时返回空。
+    private func remoteParts(
+        reference: String
+    ) -> (remote: String, branch: String)? {
+        let parts = reference.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+            errorMessage = "无法识别远程分支：\(reference)"
+            return nil
+        }
+        return (parts[0], parts[1])
+    }
+
+    /// 读取指定仓库详情。
+    ///
+    /// - Parameter repository: 目标仓库概要。
+    /// - Returns: 无返回值。
+    private func loadDetails(for repository: RepositorySummary) async {
+        isLoadingDetails = true
+        details = nil
+        selectedChangeID = nil
+        selectedCommitID = nil
+        selectedDiff = ""
+        do {
+            let loadedDetails = try await gitService.readDetails(
+                at: URL(fileURLWithPath: repository.path),
+                includeIgnored: showIgnoredChanges
+            )
+            guard selectedRepositoryID == repository.id else {
+                return
+            }
+            details = loadedDetails
+            selectedBranchID = loadedDetails.localBranches.first(where: \.isCurrent)?.id
+            if let firstChange = loadedDetails.changes.first {
+                selectChange(firstChange)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoadingDetails = false
+    }
+
+    /// 刷新仓库概要与详情。
+    ///
+    /// - Parameter repository: 需要刷新的仓库。
+    /// - Returns: 无返回值。
+    private func refresh(repository: RepositorySummary) async {
+        do {
+            async let refreshedSummary = gitService.readSummary(
+                at: URL(fileURLWithPath: repository.path)
+            )
+            async let refreshedDetails = gitService.readDetails(
+                at: URL(fileURLWithPath: repository.path),
+                includeIgnored: showIgnoredChanges
+            )
+            let (summary, loadedDetails) = try await (refreshedSummary, refreshedDetails)
+            if let index = repositories.firstIndex(where: { $0.id == repository.id }) {
+                repositories[index] = summary
+            }
+            guard selectedRepositoryID == repository.id else {
+                return
+            }
+            details = loadedDetails
+            if selectedBranch == nil {
+                selectedBranchID = loadedDetails.localBranches.first(where: \.isCurrent)?.id
+            }
+            if logReferenceFilter != nil || !logPathFilter.isEmpty {
+                await loadScopedLog(for: repository)
+            } else if selectedCommitID != nil && selectedCommit == nil {
+                selectedCommitID = nil
+            }
+            if let selectedChangeID,
+               let currentChange = loadedDetails.changes.first(where: { $0.id == selectedChangeID }) {
+                let preservedScope: ChangeDiffScope
+                if selectedChangeDiffScope == .staged && currentChange.hasStagedChanges {
+                    preservedScope = .staged
+                } else {
+                    preservedScope = .unstaged
+                }
+                selectChange(currentChange, scope: preservedScope)
+            } else if let firstChange = loadedDetails.changes.first {
+                selectChange(firstChange)
+            } else {
+                self.selectedChangeID = nil
+                selectedDiff = ""
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// 执行 Git 操作并刷新仓库。
+    ///
+    /// - Parameters:
+    ///   - arguments: Git 参数数组。
+    ///   - completion: 成功后执行的可选主线程回调。
+    /// - Returns: 无返回值。
+    private func runAndRefresh(
+        arguments: [String],
+        completion: (() -> Void)? = nil
+    ) {
+        guard let repository = selectedRepository else {
+            errorMessage = "请先选择仓库。"
+            return
+        }
+        isRunningCommand = true
+        errorMessage = nil
+        successMessage = nil
+        Task {
+            do {
+                let result = try await gitService.run(
+                    arguments: arguments,
+                    at: URL(fileURLWithPath: repository.path)
+                )
+                guard result.exitCode == 0 else {
+                    throw GitLiteError.commandFailed(
+                        command: result.command,
+                        message: result.standardError.isEmpty
+                            ? "退出码 \(result.exitCode)"
+                            : result.standardError
+                    )
+                }
+                completion?()
+                successMessage = "\(result.command) 执行完成。"
+                await refresh(repository: repository)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isRunningCommand = false
+        }
+    }
+
+    /// 按顺序执行多个 Git 操作，并在全部成功后刷新仓库。
+    ///
+    /// - Parameters:
+    ///   - argumentsSequence: 按执行顺序排列的 Git 参数数组。
+    ///   - completion: 全部成功后执行的可选主线程回调。
+    /// - Returns: 无返回值。
+    private func runSequenceAndRefresh(
+        argumentsSequence: [[String]],
+        completion: (() -> Void)? = nil
+    ) {
+        guard !argumentsSequence.isEmpty else {
+            return
+        }
+        guard let repository = selectedRepository else {
+            errorMessage = "请先选择仓库。"
+            return
+        }
+        // 1. 锁定仓库并清除上一轮命令提示。
+        isRunningCommand = true
+        errorMessage = nil
+        successMessage = nil
+        Task {
+            do {
+                var lastCommand = ""
+                // 2. 严格按顺序执行命令，任一步失败立即停止。
+                for arguments in argumentsSequence {
+                    let result = try await gitService.run(
+                        arguments: arguments,
+                        at: URL(fileURLWithPath: repository.path)
+                    )
+                    guard result.exitCode == 0 else {
+                        throw GitLiteError.commandFailed(
+                            command: result.command,
+                            message: result.standardError.isEmpty
+                                ? "退出码 \(result.exitCode)"
+                                : result.standardError
+                        )
+                    }
+                    lastCommand = result.command
+                }
+                // 3. 应用成功后的界面状态。
+                completion?()
+                successMessage = "\(lastCommand) 执行完成。"
+                // 4. 重新读取真实仓库状态并解除操作锁。
+                await refresh(repository: repository)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isRunningCommand = false
+        }
+    }
+}
