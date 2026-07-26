@@ -3,6 +3,9 @@ import SwiftUI
 
 /// 展示界面操作和手动 Git 命令的可折叠底部终端。
 struct GitTerminalPanel: View {
+    /// 所在内容区的总高度；面板最大高度按其比例约束。
+    var containerHeight: CGFloat = .infinity
+
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isInputFocused: Bool
@@ -14,7 +17,23 @@ struct GitTerminalPanel: View {
     @State private var isResizeCursorPushed = false
 
     private let minimumTerminalHeight = 150.0
-    private let maximumTerminalHeight = 640.0
+    private let absoluteMaximumTerminalHeight = 640.0
+    /// 内容区必须为工作区保留的最小高度。
+    private let reservedWorkspaceHeight = 220.0
+
+    /// 结合固定上限和容器高度得到的真实最大高度。
+    private var maximumTerminalHeight: Double {
+        guard containerHeight.isFinite else {
+            return absoluteMaximumTerminalHeight
+        }
+        return max(
+            minimumTerminalHeight,
+            min(
+                absoluteMaximumTerminalHeight,
+                Double(containerHeight) - reservedWorkspaceHeight
+            )
+        )
+    }
 
     /// 限制在可用范围内的当前终端高度。
     private var currentTerminalHeight: CGFloat {
@@ -264,7 +283,7 @@ struct GitTerminalPanel: View {
             .onChange(of: model.terminalEntries.last?.exitCode) { _, _ in
                 scrollToLatestEntry(using: proxy)
             }
-            .onChange(of: model.terminalEntries.last?.output.count) { _, _ in
+            .onChange(of: model.terminalEntries.last?.revision) { _, _ in
                 scrollToLatestEntry(using: proxy)
             }
         }
@@ -295,6 +314,8 @@ struct GitTerminalPanel: View {
                 if !entry.output.isEmpty {
                     GitTerminalEntryOutputView(
                         output: entry.output,
+                        revision: entry.revision,
+                        isRunning: entry.isRunning,
                         textColor: entry.exitCode == nil || entry.exitCode == 0
                             ? terminalPrimaryText
                             : terminalDanger
@@ -400,7 +421,11 @@ struct GitTerminalPanel: View {
     private func toggleTerminal() {
         isExpanded.toggle()
         if isExpanded {
-            isInputFocused = true
+            // 输入框随展开动画插入视图树，等下一轮主循环再聚焦，
+            // 避免焦点请求发生在字段挂载之前而被系统丢弃。
+            Task { @MainActor in
+                isInputFocused = true
+            }
         }
     }
 
@@ -493,31 +518,60 @@ private struct GitTerminalOutputLine: Identifiable {
 /// 将命令输出按行缓存并懒加载渲染，避免每个流式片段重排整段文本。
 private struct GitTerminalEntryOutputView: View {
     let output: String
+    /// 输出版本号；回车进度行会等长覆盖文本，长度不变但版本号会递增。
+    let revision: Int
+    let isRunning: Bool
     let textColor: Color
 
+    /// 运行中的记录最多渲染的行数，防止超长输出一次性铺满视图树。
+    private static let maximumRenderedLines = 1_000
+
     @State private var lines: [GitTerminalOutputLine] = []
+    @State private var truncatedLineCount = 0
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(lines) { line in
-                Text(line.text.isEmpty ? " " : line.text)
+        Group {
+            if isRunning {
+                // 流式阶段按行渲染，只有变化的行需要重排。
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if truncatedLineCount > 0 {
+                        Text("… 已省略前 \(truncatedLineCount) 行 …")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(lines) { line in
+                        Text(line.text.isEmpty ? " " : line.text)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(textColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .onAppear(perform: rebuildLines)
+                .onChange(of: revision) { _, _ in
+                    rebuildLines()
+                }
+            } else {
+                // 完成后的记录用单个文本渲染一次，恢复跨行拖选复制能力。
+                Text(verbatim: output)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(textColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .onAppear(perform: rebuildLines)
-        .onChange(of: output.count) { _, _ in
-            rebuildLines()
-        }
     }
 
-    /// 在输出长度变化时重新拆分行缓存。
+    /// 在输出版本变化时重新拆分行缓存。
     ///
     /// - Returns: 无返回值。
     private func rebuildLines() {
-        lines = output
-            .components(separatedBy: .newlines)
+        var allLines = output.components(separatedBy: .newlines)
+        if allLines.count > Self.maximumRenderedLines {
+            truncatedLineCount = allLines.count - Self.maximumRenderedLines
+            allLines.removeFirst(truncatedLineCount)
+        } else {
+            truncatedLineCount = 0
+        }
+        lines = allLines
             .enumerated()
             .map { GitTerminalOutputLine(id: $0.offset, text: $0.element) }
     }

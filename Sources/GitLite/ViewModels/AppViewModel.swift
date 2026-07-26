@@ -146,6 +146,9 @@ final class AppViewModel: ObservableObject {
     private var isTerminated = false
     private var errorNoticeDismissalTask: Task<Void, Never>?
     private var successNoticeDismissalTask: Task<Void, Never>?
+    /// 等待合并写入终端的输出块，按终端记录分组。
+    private var pendingTerminalChunks: [UUID: String] = [:]
+    private var terminalFlushTask: Task<Void, Never>?
     private static let terminalEntryLimit = 200
     private static let terminalOutputCharacterLimit = 300_000
     /// 超过上限该余量后才触发一次截断，避免每个输出块都搬移整串文本。
@@ -153,6 +156,8 @@ final class AppViewModel: ObservableObject {
     /// 单次截断后的目标长度，低于上限以便下次继续累积。
     private static let terminalOutputTrimTarget = 240_000
     private static let terminalTruncationMarker = "… 前部输出过长，已省略 …\n"
+    /// 选中文件 Diff 的加载占位文本。
+    private static let diffLoadingPlaceholder = "正在读取 Diff…"
     /// 匹配 CSI 形式的 ANSI 转义序列（如 `\u{1B}[32m`、`\u{1B}[2K`）。
     private static let ansiEscapeExpression = try? NSRegularExpression(
         pattern: "\u{1B}\\[[0-9;:?]*[ -/]*[@-~]"
@@ -460,13 +465,23 @@ final class AppViewModel: ObservableObject {
             }
             let foundRepositories = scanResult.repositories
             repositories = foundRepositories
+            let previousWorkspacePath = defaults.string(forKey: Keys.workspacePath)
             defaults.set(path, forKey: Keys.workspacePath)
-            pruneRepositoryMetadata(existingIDs: Set(foundRepositories.map(\.id)))
+            // 只有重扫同一工作区且扫描完整成功时才修剪收藏与关键字：
+            // 切换工作区或部分目录读取失败时，缺席仓库并不代表已被删除。
+            if previousWorkspacePath == path, scanResult.warnings.isEmpty {
+                pruneRepositoryMetadata(existingIDs: Set(foundRepositories.map(\.id)))
+            }
 
             // 4. 优先恢复上次仓库，否则选择第一个仓库。
             let nextSelection = foundRepositories.first(where: { $0.id == previousSelection })
                 ?? foundRepositories.first(where: { favoriteRepositoryIDs.contains($0.id) })
                 ?? foundRepositories.first
+            if selectedRepositoryID != nextSelection?.id {
+                // 切换到不同仓库时清空旧的日志范围过滤，
+                // 避免残留引用在新仓库上触发 unknown revision 报错。
+                resetLogFilters()
+            }
             selectedRepositoryID = nextSelection?.id
             defaults.set(nextSelection?.id, forKey: Keys.selectedRepositoryPath)
 
@@ -713,7 +728,8 @@ final class AppViewModel: ObservableObject {
                 }
             }
             do {
-                let commits = try await gitService.readCommits(
+                // 1. 解析修订并优先在当前日志中直接选中，保持现有日志范围。
+                let resolvedCommits = try await gitService.readCommits(
                     at: URL(fileURLWithPath: repository.path),
                     reference: trimmed,
                     path: nil,
@@ -723,15 +739,30 @@ final class AppViewModel: ObservableObject {
                       selectedRepositoryID == repository.id else {
                     return
                 }
-                guard let commit = commits.first else {
+                guard let commit = resolvedCommits.first else {
                     errorMessage = "未找到 \(trimmed)。"
                     return
                 }
-                await replaceCommits(commits, generation: generation)
+                if details?.commits.contains(where: { $0.id == commit.id }) == true {
+                    selectedCommitID = commit.id
+                    successMessage = "已定位到 \(commit.shortHash)。"
+                    return
+                }
+
+                // 2. 当前日志不含该提交时，加载以该修订为起点的完整历史，
+                //    并把它记录为日志范围，让后续自动刷新保持这一视图。
+                let commits = try await gitService.readCommits(
+                    at: URL(fileURLWithPath: repository.path),
+                    reference: trimmed,
+                    path: nil,
+                    maxCount: 500
+                )
                 guard generation == logLoadGeneration,
                       selectedRepositoryID == repository.id else {
                     return
                 }
+                logReferenceFilter = trimmed
+                replaceCommits(commits, generation: generation)
                 selectedCommitID = commit.id
                 successMessage = "已定位到 \(commit.shortHash)。"
             } catch {
@@ -794,11 +825,7 @@ final class AppViewModel: ObservableObject {
                     return
                 }
                 logReferenceFilter = branch.name
-                await replaceCommits(branchCommits, generation: generation)
-                guard generation == logLoadGeneration,
-                      selectedRepositoryID == repository.id else {
-                    return
-                }
+                replaceCommits(branchCommits, generation: generation)
                 selectedCommitID = headCommit.id
             } catch {
                 guard generation == logLoadGeneration,
@@ -837,6 +864,11 @@ final class AppViewModel: ObservableObject {
     ///
     /// - Returns: 无返回值；命令或扫描进行中不会启动并发刷新。
     func refreshAfterApplicationActivation() {
+        // “今天/最近 7 天”等日期筛选基于计算时刻的截止时间；
+        // 应用重新激活（可能已跨天）时刷新一次，避免筛选结果悄悄过期。
+        if logDateFilter != .all {
+            recomputeFilteredCommits()
+        }
         guard let repository = selectedRepository,
               !isRunningCommand,
               !isScanning,
@@ -1105,12 +1137,18 @@ final class AppViewModel: ObservableObject {
                     return
                 }
                 // 3. 仅展示 Git 的真实输出；空输出明确表示没有差异。
+                //    整仓 Diff 在大仓库上可达数百 MB，超过展示上限时截断，
+                //    避免结果窗口把内存耗尽。
+                var content = result.standardOutput
+                let displayLimit = 2_000_000
+                if content.utf8.count > displayLimit {
+                    content = String(content.prefix(displayLimit))
+                        + "\n… Diff 过长，仅展示前 2 MB。完整差异请使用终端查看。"
+                }
                 branchComparison = GitBranchComparison(
                     id: comparisonID,
                     title: title,
-                    content: result.standardOutput.isEmpty
-                        ? "没有差异。"
-                        : result.standardOutput,
+                    content: content.isEmpty ? "没有差异。" : content,
                     isLoading: false
                 )
             } catch {
@@ -1288,7 +1326,7 @@ final class AppViewModel: ObservableObject {
             ?? (change.hasStagedChanges && !change.hasUnstagedChanges ? .staged : .unstaged)
         selectedChangeID = change.id
         selectedChangeDiffScope = nextScope
-        selectedDiff = "正在读取 Diff…"
+        selectedDiff = Self.diffLoadingPlaceholder
         let repositoryID = repository.id
         let changeID = change.id
         diffTask?.cancel()
@@ -1372,6 +1410,12 @@ final class AppViewModel: ObservableObject {
     /// - Parameter change: 已由界面确认的文件变更。
     /// - Returns: 无返回值。
     func discard(_ change: WorkingTreeChange) {
+        guard !change.isConflicted else {
+            // 冲突文件直接 restore 会报晦涩的 “needs merge” 错误；
+            // 选边覆盖又可能悄悄丢掉用户已完成的合并工作，改为明确提示。
+            errorMessage = "\(change.path) 处于合并冲突状态，请先解决冲突或使用 merge --abort 放弃合并。"
+            return
+        }
         let arguments: [String]
         if change.isIgnored {
             // 忽略文件不在索引中，restore 会失败；必须用 clean -x 才能删除。
@@ -1528,12 +1572,13 @@ final class AppViewModel: ObservableObject {
         // 4. 取消只负责界面提示的延迟任务。
         errorNoticeDismissalTask?.cancel()
         successNoticeDismissalTask?.cancel()
+        terminalFlushTask?.cancel()
 
         // 5. 使已发出的异步刷新与扫描结果失效。
-        refreshGeneration += 1
-        logLoadGeneration += 1
-        detailsLoadGeneration += 1
-        workspaceLoadGeneration += 1
+        refreshGeneration &+= 1
+        logLoadGeneration &+= 1
+        detailsLoadGeneration &+= 1
+        workspaceLoadGeneration &+= 1
     }
 
     /// 清除当前提示。
@@ -1654,6 +1699,12 @@ final class AppViewModel: ObservableObject {
         let reference = logReferenceFilter
         let path = logPathFilter
         isLoadingLog = true
+        // 任何提前返回路径都必须复位加载标记，否则自动刷新会被永久禁用。
+        defer {
+            if generation == logLoadGeneration {
+                isLoadingLog = false
+            }
+        }
         do {
             let commits = try await gitService.readCommits(
                 at: URL(fileURLWithPath: repository.path),
@@ -1667,10 +1718,7 @@ final class AppViewModel: ObservableObject {
                   logPathFilter == path else {
                 return
             }
-            await replaceCommits(commits, generation: generation)
-            guard generation == logLoadGeneration else {
-                return
-            }
+            replaceCommits(commits, generation: generation)
             if let selectedCommitID,
                commits.contains(where: { $0.id == selectedCommitID }) {
                 self.selectedCommitID = selectedCommitID
@@ -1681,9 +1729,6 @@ final class AppViewModel: ObservableObject {
             errorMessage = error.localizedDescription
         } catch {
             return
-        }
-        if generation == logLoadGeneration {
-            isLoadingLog = false
         }
     }
 
@@ -1696,27 +1741,11 @@ final class AppViewModel: ObservableObject {
     private func replaceCommits(
         _ commits: [GitCommit],
         generation: Int
-    ) async {
-        guard details != nil, let repository = selectedRepository else {
-            return
-        }
-        // 1. 重算 HEAD 可达集合，避免新日志沿用旧集合导致包含关系底色错误。
-        //    与详情加载保持一致，限制遍历数量以免超大仓库拖慢刷新。
-        var reachableCommitIDs: Set<String> = []
-        if let result = try? await gitService.run(
-            arguments: ["rev-list", "--max-count=4000", "HEAD"],
-            at: URL(fileURLWithPath: repository.path)
-        ), result.exitCode == 0 {
-            reachableCommitIDs = Set(
-                result.standardOutput
-                    .split(whereSeparator: \.isNewline)
-                    .map(String.init)
-            )
-        }
-        // 2. 等待期间可能已有更新的日志加载或仓库切换，过期结果直接丢弃。
-        guard generation == logLoadGeneration,
-              selectedRepositoryID == repository.id,
-              let details else {
+    ) {
+        // HEAD 可达集合只随 HEAD 移动变化，与展示哪些提交无关；
+        // HEAD 移动的场景（提交、切分支等）都会触发详情重载并重算该集合，
+        // 因此这里直接沿用现有集合，避免每次日志替换都额外执行 rev-list。
+        guard generation == logLoadGeneration, let details else {
             return
         }
         self.details = RepositoryDetails(
@@ -1725,7 +1754,7 @@ final class AppViewModel: ObservableObject {
             myBranchIDs: details.myBranchIDs,
             tags: details.tags,
             commits: commits,
-            headReachableCommitIDs: reachableCommitIDs,
+            headReachableCommitIDs: details.headReachableCommitIDs,
             changes: details.changes,
             authorName: details.authorName,
             authorEmail: details.authorEmail
@@ -1917,11 +1946,28 @@ final class AppViewModel: ObservableObject {
             guard selectedRepositoryID == repository.id else {
                 return
             }
-            details = loadedDetails
+            let hasScopedLog = logReferenceFilter != nil || !logPathFilter.isEmpty
+            if hasScopedLog, let currentDetails = details {
+                // 日志处于范围模式时保留当前提交列表，避免先闪现全量日志
+                // 再被范围日志替换；分支、变更等其余详情立即更新。
+                details = RepositoryDetails(
+                    localBranches: loadedDetails.localBranches,
+                    remoteBranches: loadedDetails.remoteBranches,
+                    myBranchIDs: loadedDetails.myBranchIDs,
+                    tags: loadedDetails.tags,
+                    commits: currentDetails.commits,
+                    headReachableCommitIDs: loadedDetails.headReachableCommitIDs,
+                    changes: loadedDetails.changes,
+                    authorName: loadedDetails.authorName,
+                    authorEmail: loadedDetails.authorEmail
+                )
+            } else {
+                details = loadedDetails
+            }
             if selectedBranch == nil {
                 selectedBranchID = loadedDetails.localBranches.first(where: \.isCurrent)?.id
             }
-            if logReferenceFilter != nil || !logPathFilter.isEmpty {
+            if hasScopedLog {
                 await loadScopedLog(for: repository)
                 guard !Task.isCancelled, generation == refreshGeneration else {
                     return
@@ -2004,7 +2050,16 @@ final class AppViewModel: ObservableObject {
                     selectedDiff = diff
                 }
             } catch {
-                // 静默刷新失败时保留当前 Diff，不打断用户。
+                // 静默刷新失败时保留当前 Diff，不打断用户；
+                // 但若现有内容还是加载占位符（上一次读取被取消），
+                // 必须替换掉它，避免“正在读取”永久停留。
+                guard !Task.isCancelled,
+                      selectedRepositoryID == repositoryID,
+                      selectedChangeID == changeID,
+                      selectedDiff == Self.diffLoadingPlaceholder else {
+                    return
+                }
+                selectedDiff = error.localizedDescription
             }
         }
     }
@@ -2087,12 +2142,29 @@ final class AppViewModel: ObservableObject {
             } catch {
                 operationError = error.localizedDescription
             }
-            await refresh(repository: repository)
+            await refreshAfterTrackedCommand(repository: repository)
             if let operationError, selectedRepositoryID == repository.id {
                 errorMessage = operationError
             }
             isRunningCommand = false
             commandTask = nil
+        }
+    }
+
+    /// 在命令任务内刷新仓库；任务被取消时改用独立任务执行。
+    ///
+    /// 用户取消命令后当前任务已带取消标记，直接刷新会在取消守卫处
+    /// 丢弃全部结果，导致界面停留在命令中断前的旧状态。
+    ///
+    /// - Parameter repository: 命令作用的仓库。
+    /// - Returns: 无返回值。
+    private func refreshAfterTrackedCommand(repository: RepositorySummary) async {
+        if Task.isCancelled {
+            Task { [weak self] in
+                await self?.refresh(repository: repository)
+            }
+        } else {
+            await refresh(repository: repository)
         }
     }
 
@@ -2144,8 +2216,8 @@ final class AppViewModel: ObservableObject {
             } catch {
                 operationError = error.localizedDescription
             }
-            // 4. 无论全部成功还是部分失败，都重新读取真实仓库状态。
-            await refresh(repository: repository)
+            // 4. 无论全部成功、部分失败还是被取消，都重新读取真实仓库状态。
+            await refreshAfterTrackedCommand(repository: repository)
             if let operationError, selectedRepositoryID == repository.id {
                 errorMessage = operationError
             }
@@ -2235,35 +2307,45 @@ final class AppViewModel: ObservableObject {
         id: UUID,
         result: GitCommandResult
     ) {
+        flushPendingTerminalChunks()
         guard let index = terminalEntries.firstIndex(where: { $0.id == id }) else {
             return
         }
-        terminalEntries[index].output = result.displayOutput
+        // 最终覆盖同样经过 ANSI 清理、回车重放和截断，
+        // 避免命令结束时把流式阶段清理好的内容替换回乱码原文。
+        terminalEntries[index].output = Self.renderedTerminalText(
+            from: result.displayOutput
+        )
         terminalEntries[index].exitCode = result.exitCode
+        terminalEntries[index].revision &+= 1
     }
 
-    /// 将 Git 进程的实时输出追加到对应终端记录。
+    /// 把原始命令输出渲染为终端可直接展示的纯文本。
+    ///
+    /// - Parameter text: 可能包含 ANSI 转义与回车进度行的原始输出。
+    /// - Returns: 清理并按需截断后的文本。
+    private static func renderedTerminalText(from text: String) -> String {
+        var output = ""
+        appendRenderedTerminalChunk(text, to: &output)
+        return output
+    }
+
+    /// 将单个输出块渲染并追加到已有终端文本上。
     ///
     /// - Parameters:
-    ///   - id: 正在执行的终端记录标识。
-    ///   - chunk: 本次收到的标准输出或标准错误文本。
-    /// - Returns: 无返回值；超过单条限制时保留最新内容。
-    private func appendTerminalOutput(
-        id: UUID,
-        chunk: String
+    ///   - chunk: 新收到的原始输出块。
+    ///   - output: 追加目标；回车会原地覆盖其最后一行。
+    /// - Returns: 无返回值；超过上限时会一次性截断到目标长度。
+    private static func appendRenderedTerminalChunk(
+        _ chunk: String,
+        to output: inout String
     ) {
-        guard !chunk.isEmpty,
-              let index = terminalEntries.firstIndex(where: { $0.id == id }),
-              terminalEntries[index].isRunning else {
-            return
-        }
         // 1. 去掉 ANSI 转义序列，并把 \r\n 归一为普通换行。
-        let sanitized = Self.strippingANSIEscapeSequences(from: chunk)
+        let sanitized = strippingANSIEscapeSequences(from: chunk)
             .replacingOccurrences(of: "\r\n", with: "\n")
         guard !sanitized.isEmpty else {
             return
         }
-        var output = terminalEntries[index].output
         if sanitized.contains("\r") {
             // 2. 回车表示进度行原地覆盖：清掉当前行已有内容，让后续文本原地更新，
             //    避免 “Receiving objects: N%” 之类的进度输出不断堆叠。
@@ -2283,21 +2365,73 @@ final class AppViewModel: ObservableObject {
         }
         // 3. 超出上限一个余量后再一次性截断到目标长度，
         //    避免每个输出块都整串搬移，也不会反复吞掉截断提示。
-        if output.count > Self.terminalOutputCharacterLimit + Self.terminalOutputTrimMargin {
-            if output.hasPrefix(Self.terminalTruncationMarker) {
-                output.removeFirst(Self.terminalTruncationMarker.count)
+        //    先用 O(1) 的 UTF-8 字节数做粗判（字节数 ≥ 字符数），
+        //    绝大多数块无需走 O(n) 的字符计数。
+        guard output.utf8.count > terminalOutputCharacterLimit + terminalOutputTrimMargin else {
+            return
+        }
+        if output.count > terminalOutputCharacterLimit + terminalOutputTrimMargin {
+            if output.hasPrefix(terminalTruncationMarker) {
+                output.removeFirst(terminalTruncationMarker.count)
             }
-            let excess = output.count - Self.terminalOutputTrimTarget
+            let excess = output.count - terminalOutputTrimTarget
             if excess > 0 {
                 output.removeFirst(excess)
                 // 对齐到下一行开头，避免留下半行残余。
                 if let firstNewline = output.firstIndex(of: "\n") {
                     output.removeSubrange(...firstNewline)
                 }
-                output = Self.terminalTruncationMarker + output
+                output = terminalTruncationMarker + output
             }
         }
-        terminalEntries[index].output = output
+    }
+
+    /// 将 Git 进程的实时输出追加到对应终端记录。
+    ///
+    /// - Parameters:
+    ///   - id: 正在执行的终端记录标识。
+    ///   - chunk: 本次收到的标准输出或标准错误文本。
+    /// - Returns: 无返回值；超过单条限制时保留最新内容。
+    private func appendTerminalOutput(
+        id: UUID,
+        chunk: String
+    ) {
+        guard !chunk.isEmpty else {
+            return
+        }
+        // 高频输出（clone/fetch 进度）按 50 毫秒窗口合并后再发布，
+        // 否则每个管道块都会触发一次全局 @Published 更新，拖慢整个界面。
+        pendingTerminalChunks[id, default: ""].append(chunk)
+        guard terminalFlushTask == nil else {
+            return
+        }
+        terminalFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            self?.flushPendingTerminalChunks()
+        }
+    }
+
+    /// 把待合并的输出块一次性写入对应终端记录。
+    ///
+    /// - Returns: 无返回值。
+    private func flushPendingTerminalChunks() {
+        terminalFlushTask?.cancel()
+        terminalFlushTask = nil
+        guard !pendingTerminalChunks.isEmpty else {
+            return
+        }
+        let chunks = pendingTerminalChunks
+        pendingTerminalChunks = [:]
+        for (id, chunk) in chunks {
+            guard let index = terminalEntries.firstIndex(where: { $0.id == id }),
+                  terminalEntries[index].isRunning else {
+                continue
+            }
+            var output = terminalEntries[index].output
+            Self.appendRenderedTerminalChunk(chunk, to: &output)
+            terminalEntries[index].output = output
+            terminalEntries[index].revision &+= 1
+        }
     }
 
     /// 去掉文本中的 ANSI 转义序列。
@@ -2323,6 +2457,7 @@ final class AppViewModel: ObservableObject {
     ///   - error: Git 服务抛出的调用异常。
     /// - Returns: 无返回值。
     private func failTerminalCommandIfNeeded(id: UUID, error: Error) {
+        flushPendingTerminalChunks()
         guard let index = terminalEntries.firstIndex(where: { $0.id == id }),
               terminalEntries[index].isRunning else {
             return
@@ -2333,5 +2468,6 @@ final class AppViewModel: ObservableObject {
         }
         terminalEntries[index].output.append(error.localizedDescription)
         terminalEntries[index].exitCode = -1
+        terminalEntries[index].revision &+= 1
     }
 }

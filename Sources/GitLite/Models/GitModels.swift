@@ -235,10 +235,6 @@ struct WorkingTreeChange: Identifiable, Hashable, Sendable {
         workTreeStatus != " " && workTreeStatus != "?" && workTreeStatus != "!"
     }
 
-    var isStaged: Bool {
-        hasStagedChanges
-    }
-
     var isUntracked: Bool {
         indexStatus == "?" && workTreeStatus == "?"
     }
@@ -247,12 +243,25 @@ struct WorkingTreeChange: Identifiable, Hashable, Sendable {
         indexStatus == "!" && workTreeStatus == "!"
     }
 
+    /// 是否处于合并冲突（unmerged）状态。
+    ///
+    /// 对应 porcelain 的 DD、AU、UD、UA、DU、AA、UU 组合。
+    var isConflicted: Bool {
+        indexStatus == "U"
+            || workTreeStatus == "U"
+            || (indexStatus == "A" && workTreeStatus == "A")
+            || (indexStatus == "D" && workTreeStatus == "D")
+    }
+
     var statusText: String {
         if isIgnored {
             return "已忽略"
         }
         if isUntracked {
             return "未跟踪"
+        }
+        if isConflicted {
+            return "冲突"
         }
         if indexStatus == "A" {
             return "新增"
@@ -263,10 +272,10 @@ struct WorkingTreeChange: Identifiable, Hashable, Sendable {
         if indexStatus == "R" || workTreeStatus == "R" {
             return "重命名"
         }
-        if isStaged && workTreeStatus != " " {
+        if hasStagedChanges && workTreeStatus != " " {
             return "已暂存 · 有修改"
         }
-        return isStaged ? "已暂存" : "已修改"
+        return hasStagedChanges ? "已暂存" : "已修改"
     }
 }
 
@@ -312,6 +321,9 @@ struct GitTerminalEntry: Identifiable, Equatable, Sendable {
     let startedAt: Date
     var output: String
     var exitCode: Int32?
+    /// 输出内容版本号；每次写入递增。回车进度行会原地等长覆盖文本，
+    /// 视图必须观察版本号而非长度才能感知这类变化。
+    var revision: Int = 0
 
     /// 当前命令是否仍在执行。
     var isRunning: Bool {

@@ -14,73 +14,73 @@ struct GitService: Sendable {
     /// - Parameter repositoryURL: Git 仓库目录。
     /// - Returns: 当前分支、上游、领先/落后和变更数量。
     func readSummary(at repositoryURL: URL) async throws -> RepositorySummary {
-        try await Task.detached(priority: .userInitiated) {
-            // 1. 验证仓库并解析仓库根目录。
-            let rootResult = await Self.execute(arguments: ["rev-parse", "--show-toplevel"], in: repositoryURL)
-            let rootPath = try Self.requireSuccess(rootResult)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rootPath.isEmpty else {
-                throw GitLiteError.invalidRepository(repositoryURL.path)
-            }
+        // execute 已完全非阻塞，这里不再包一层 Task.detached：
+        // detached 任务不继承取消，会让上层的 Task.cancel 全部失效。
+        // 1. 验证仓库并解析仓库根目录。
+        let rootResult = await Self.execute(arguments: ["rev-parse", "--show-toplevel"], in: repositoryURL)
+        let rootPath = try Self.requireSuccess(rootResult)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rootPath.isEmpty else {
+            throw GitLiteError.invalidRepository(repositoryURL.path)
+        }
 
-            // 2. 读取当前分支；分离头指针时退回短提交哈希。
-            let branchResult = await Self.execute(arguments: ["symbolic-ref", "--short", "-q", "HEAD"], in: repositoryURL)
-            let isDetached = branchResult.exitCode != 0
-            let currentBranch: String
-            if isDetached {
-                currentBranch = try Self.requireSuccess(
-                    await Self.execute(arguments: ["rev-parse", "--short", "HEAD"], in: repositoryURL)
-                ).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                currentBranch = branchResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+        // 2. 读取当前分支；分离头指针时退回短提交哈希。
+        let branchResult = await Self.execute(arguments: ["symbolic-ref", "--short", "-q", "HEAD"], in: repositoryURL)
+        let isDetached = branchResult.exitCode != 0
+        let currentBranch: String
+        if isDetached {
+            currentBranch = try Self.requireSuccess(
+                await Self.execute(arguments: ["rev-parse", "--short", "HEAD"], in: repositoryURL)
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            currentBranch = branchResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
-            // 3. 读取上游关系、远程列表与领先/落后数量。
-            let upstreamResult = await Self.execute(
-                arguments: ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-                in: repositoryURL
-            )
-            let upstream = upstreamResult.exitCode == 0
-                ? upstreamResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-                : nil
-            let remoteOutput = try Self.requireSuccess(
-                await Self.execute(arguments: ["remote"], in: repositoryURL)
-            )
-            let remoteNames = remoteOutput
-                .split(whereSeparator: \.isNewline)
-                .map(String.init)
-                .sorted()
-            let hasCommits = await Self.execute(
-                arguments: ["rev-parse", "--verify", "--quiet", "HEAD"],
-                in: repositoryURL
-            ).exitCode == 0
-            let counts = try await Self.readAheadBehind(
-                localReference: "HEAD",
-                upstream: upstream,
-                repositoryURL: repositoryURL
-            )
+        // 3. 读取上游关系、远程列表与领先/落后数量。
+        let upstreamResult = await Self.execute(
+            arguments: ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            in: repositoryURL
+        )
+        let upstream = upstreamResult.exitCode == 0
+            ? upstreamResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let remoteOutput = try Self.requireSuccess(
+            await Self.execute(arguments: ["remote"], in: repositoryURL)
+        )
+        let remoteNames = remoteOutput
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .sorted()
+        let hasCommits = await Self.execute(
+            arguments: ["rev-parse", "--verify", "--quiet", "HEAD"],
+            in: repositoryURL
+        ).exitCode == 0
+        let counts = try await Self.readAheadBehind(
+            localReference: "HEAD",
+            upstream: upstream,
+            repositoryURL: repositoryURL
+        )
 
-            // 4. 统计真实工作区变更并返回概要；与详情页使用同一套
-            //    porcelain 解析规则，保证角标数字和变更列表一致。
-            let changedFiles = try await Self.readChanges(
-                repositoryURL: repositoryURL,
-                includeIgnored: false
-            ).count
-            let normalizedRoot = URL(fileURLWithPath: rootPath).standardizedFileURL
-            return RepositorySummary(
-                id: normalizedRoot.path,
-                name: normalizedRoot.lastPathComponent,
-                path: normalizedRoot.path,
-                currentBranch: currentBranch,
-                upstream: upstream,
-                remoteNames: remoteNames,
-                ahead: counts.ahead,
-                behind: counts.behind,
-                changedFiles: changedFiles,
-                isDetached: isDetached,
-                hasCommits: hasCommits
-            )
-        }.value
+        // 4. 统计真实工作区变更并返回概要；与详情页使用同一套
+        //    porcelain 解析规则，保证角标数字和变更列表一致。
+        let changedFiles = try await Self.readChanges(
+            repositoryURL: repositoryURL,
+            includeIgnored: false
+        ).count
+        let normalizedRoot = URL(fileURLWithPath: rootPath).standardizedFileURL
+        return RepositorySummary(
+            id: normalizedRoot.path,
+            name: normalizedRoot.lastPathComponent,
+            path: normalizedRoot.path,
+            currentBranch: currentBranch,
+            upstream: upstream,
+            remoteNames: remoteNames,
+            ahead: counts.ahead,
+            behind: counts.behind,
+            changedFiles: changedFiles,
+            isDetached: isDetached,
+            hasCommits: hasCommits
+        )
     }
 
     /// 读取所选仓库的分支、提交、身份和文件变更。
@@ -93,56 +93,52 @@ struct GitService: Sendable {
         at repositoryURL: URL,
         includeIgnored: Bool = false
     ) async throws -> RepositoryDetails {
-        try await Task.detached(priority: .userInitiated) {
-            // 1. 读取本地分支和各自上游状态。
-            let localBranches = try await Self.readLocalBranches(repositoryURL: repositoryURL)
+        // 1. 相互独立的读取并发执行；各命令均为只读且不会争抢索引锁，
+        //    大仓库上可显著缩短一次刷新的总耗时。
+        async let localBranchesTask = Self.readLocalBranches(repositoryURL: repositoryURL)
+        async let remoteBranchesTask = Self.readRemoteBranches(repositoryURL: repositoryURL)
+        async let tagsTask = Self.readTags(repositoryURL: repositoryURL)
+        async let commitsTask = Self.readCommits(
+            repositoryURL: repositoryURL,
+            reference: nil,
+            path: nil,
+            maxCount: 500
+        )
+        async let headReachableTask = Self.readHeadReachableCommitIDs(
+            repositoryURL: repositoryURL
+        )
+        async let changesTask = Self.readChanges(
+            repositoryURL: repositoryURL,
+            includeIgnored: includeIgnored
+        )
+        async let identityTask = Self.readUserIdentity(repositoryURL: repositoryURL)
 
-            // 2. 读取全部远程分支。
-            let remoteBranches = try await Self.readRemoteBranches(repositoryURL: repositoryURL)
+        let localBranches = try await localBranchesTask
+        let remoteBranches = try await remoteBranchesTask
+        let tags = try await tagsTask
+        let commits = try await commitsTask
+        let headReachableCommitIDs = try await headReachableTask
+        let changes = try await changesTask
+        let identity = await identityTask
 
-            // 3. 读取标签和所有引用可达的最近提交。
-            let tags = try await Self.readTags(repositoryURL: repositoryURL)
-            let commits = try await Self.readCommits(
-                repositoryURL: repositoryURL,
-                reference: nil,
-                path: nil,
-                maxCount: 500
-            )
-            let headReachableCommitIDs = try await Self.readHeadReachableCommitIDs(
-                repositoryURL: repositoryURL
-            )
-
-            // 4. 读取工作区、暂存区、提交身份与可选忽略文件。
-            let changes = try await Self.readChanges(
-                repositoryURL: repositoryURL,
-                includeIgnored: includeIgnored
-            )
-            let authorName = await Self.readOptionalConfig(
-                key: "user.name",
-                repositoryURL: repositoryURL
-            )
-            let authorEmail = await Self.readOptionalConfig(
-                key: "user.email",
-                repositoryURL: repositoryURL
-            )
-            let myBranchIDs = await Self.readMyBranchIDs(
-                localBranches: localBranches,
-                remoteBranches: remoteBranches,
-                authorEmail: authorEmail,
-                repositoryURL: repositoryURL
-            )
-            return RepositoryDetails(
-                localBranches: localBranches,
-                remoteBranches: remoteBranches,
-                myBranchIDs: myBranchIDs,
-                tags: tags,
-                commits: commits,
-                headReachableCommitIDs: headReachableCommitIDs,
-                changes: changes,
-                authorName: authorName,
-                authorEmail: authorEmail
-            )
-        }.value
+        // 2. 分支归属识别依赖分支列表与提交邮箱，最后串行执行。
+        let myBranchIDs = await Self.readMyBranchIDs(
+            localBranches: localBranches,
+            remoteBranches: remoteBranches,
+            authorEmail: identity.email,
+            repositoryURL: repositoryURL
+        )
+        return RepositoryDetails(
+            localBranches: localBranches,
+            remoteBranches: remoteBranches,
+            myBranchIDs: myBranchIDs,
+            tags: tags,
+            commits: commits,
+            headReachableCommitIDs: headReachableCommitIDs,
+            changes: changes,
+            authorName: identity.name,
+            authorEmail: identity.email
+        )
     }
 
     /// 根据本地分支最早的 Reflog 身份识别当前 Git 用户创建的分支。
@@ -252,14 +248,12 @@ struct GitService: Sendable {
         path: String?,
         maxCount: Int = 500
     ) async throws -> [GitCommit] {
-        try await Task.detached(priority: .userInitiated) {
-            try await Self.readCommits(
-                repositoryURL: repositoryURL,
-                reference: reference,
-                path: path,
-                maxCount: maxCount
-            )
-        }.value
+        try await Self.readCommits(
+            repositoryURL: repositoryURL,
+            reference: reference,
+            path: path,
+            maxCount: maxCount
+        )
     }
 
     /// 执行任意 Git 子命令。
@@ -269,12 +263,10 @@ struct GitService: Sendable {
     ///   - repositoryURL: Git 仓库目录。
     /// - Returns: 命令退出码以及标准输出和错误输出。
     func run(arguments: [String], at repositoryURL: URL) async throws -> GitCommandResult {
-        try await Task.detached(priority: .userInitiated) {
-            guard !arguments.isEmpty else {
-                throw GitLiteError.invalidCommand("请输入 Git 子命令。")
-            }
-            return await Self.execute(arguments: arguments, in: repositoryURL)
-        }.value
+        guard !arguments.isEmpty else {
+            throw GitLiteError.invalidCommand("请输入 Git 子命令。")
+        }
+        return await Self.execute(arguments: arguments, in: repositoryURL)
     }
 
     /// 执行可实时输出且可被任务取消的 Git 子命令。
@@ -353,29 +345,27 @@ struct GitService: Sendable {
         scope: ChangeDiffScope,
         at repositoryURL: URL
     ) async throws -> String {
-        try await Task.detached(priority: .userInitiated) {
-            if change.isIgnored {
-                return "忽略文件不进入普通 Git Diff。"
+        if change.isIgnored {
+            return "忽略文件不进入普通 Git Diff。"
+        }
+        if change.isUntracked {
+            // 用 --no-index 生成未跟踪文件的完整新增 Diff；有差异时退出码为 1，属于正常情况。
+            let result = await Self.execute(
+                arguments: [
+                    "diff", "--no-index", "--no-ext-diff", "--no-color",
+                    "--", "/dev/null", change.path
+                ],
+                in: repositoryURL
+            )
+            if result.exitCode == 0 || result.exitCode == 1 {
+                return result.standardOutput
             }
-            if change.isUntracked {
-                // 用 --no-index 生成未跟踪文件的完整新增 Diff；有差异时退出码为 1，属于正常情况。
-                let result = await Self.execute(
-                    arguments: [
-                        "diff", "--no-index", "--no-ext-diff", "--no-color",
-                        "--", "/dev/null", change.path
-                    ],
-                    in: repositoryURL
-                )
-                if result.exitCode == 0 || result.exitCode == 1 {
-                    return result.standardOutput
-                }
-                return try Self.requireSuccess(result)
-            }
-            let arguments = scope == .staged
-                ? ["diff", "--cached", "--no-ext-diff", "--no-color", "--", change.path]
-                : ["diff", "--no-ext-diff", "--no-color", "--", change.path]
-            return try Self.requireSuccess(await Self.execute(arguments: arguments, in: repositoryURL))
-        }.value
+            return try Self.requireSuccess(result)
+        }
+        let arguments = scope == .staged
+            ? ["diff", "--cached", "--no-ext-diff", "--no-color", "--", change.path]
+            : ["diff", "--no-ext-diff", "--no-color", "--", change.path]
+        return try Self.requireSuccess(await Self.execute(arguments: arguments, in: repositoryURL))
     }
 
     /// 读取本地分支与其上游状态。
@@ -614,7 +604,9 @@ struct GitService: Sendable {
             let originalPath = isRename && entries.indices.contains(index + 1) ? entries[index + 1] : nil
             changes.append(
                 WorkingTreeChange(
-                    id: "\(path):\(status[0]):\(status[1])",
+                    // 标识只用路径：porcelain 中每个路径仅出现一次，
+                    // 暂存/取消暂存改变状态时选中项不会因此丢失。
+                    id: path,
                     path: path,
                     indexStatus: status[0],
                     workTreeStatus: status[1],
@@ -637,22 +629,39 @@ struct GitService: Sendable {
         }
     }
 
-    /// 读取仓库作用域内可选 Git 配置。
+    /// 一次读取提交者姓名与邮箱配置。
     ///
-    /// - Parameters:
-    ///   - key: Git 配置键。
-    ///   - repositoryURL: Git 仓库目录。
-    /// - Returns: 非空配置值；键未配置时返回空。
-    private static func readOptionalConfig(
-        key: String,
+    /// - Parameter repositoryURL: Git 仓库目录。
+    /// - Returns: 已去除空白的姓名与邮箱；未配置的项为空。
+    private static func readUserIdentity(
         repositoryURL: URL
-    ) async -> String? {
-        let result = await execute(arguments: ["config", "--get", key], in: repositoryURL)
+    ) async -> (name: String?, email: String?) {
+        let result = await execute(
+            arguments: ["config", "--get-regexp", "^user\\.(name|email)$"],
+            in: repositoryURL
+        )
         guard result.exitCode == 0 else {
-            return nil
+            return (nil, nil)
         }
-        let value = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        var name: String?
+        var email: String?
+        for line in result.standardOutput.split(whereSeparator: \.isNewline) {
+            guard let separatorIndex = line.firstIndex(of: " ") else {
+                continue
+            }
+            let key = line[..<separatorIndex]
+            let value = line[line.index(after: separatorIndex)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else {
+                continue
+            }
+            if key == "user.name" {
+                name = value
+            } else if key == "user.email" {
+                email = value
+            }
+        }
+        return (name, email)
     }
 
     /// 计算某个本地引用相对上游的领先和落后数量。
@@ -736,11 +745,15 @@ struct GitService: Sendable {
     /// - Returns: 已移除 `GIT_DIR` 等仓库覆盖变量并附加固定行为变量的环境。
     static func gitProcessEnvironment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
-        // 1. 剥离可能把命令重定向到其他仓库的继承变量，保证 `-C` 生效。
+        // 1. 剥离可能把命令重定向到其他仓库或注入配置的继承变量，保证 `-C` 生效。
         for key in [
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"
         ] {
+            environment.removeValue(forKey: key)
+        }
+        for key in environment.keys where key.hasPrefix("GIT_CONFIG_") {
             environment.removeValue(forKey: key)
         }
         // 2. GIT_OPTIONAL_LOCKS=0 让状态读取不回写索引，避免刷新自触发文件事件。
@@ -807,11 +820,38 @@ struct GitService: Sendable {
         process.standardError = errorHandle
         process.environment = gitProcessEnvironment()
 
+        // 任务已被取消时不再启动新进程，直接返回取消结果。
+        guard !Task.isCancelled else {
+            temporaryFiles.closeBoth()
+            return GitCommandResult(
+                command: command,
+                standardOutput: "",
+                standardError: "命令已取消。",
+                exitCode: -1
+            )
+        }
+
         let state = ExecutionState()
+        // 超时任务独立持有，进程退出时立即撤销，
+        // 避免每条命令的 Process 与文件句柄被闭包多保留 120 秒。
+        let timeoutWorkItem = DispatchWorkItem {
+            guard process.isRunning else {
+                return
+            }
+            state.markTimedOut()
+            process.terminate()
+            let processID = process.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+                if process.isRunning {
+                    Darwin.kill(processID, SIGKILL)
+                }
+            }
+        }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<GitCommandResult, Never>) in
                 // 1. 进程退出后在 GCD 回调线程读取临时文件并恢复 continuation。
                 process.terminationHandler = { finishedProcess in
+                    timeoutWorkItem.cancel()
                     outputHandle.seek(toFileOffset: 0)
                     errorHandle.seek(toFileOffset: 0)
                     let output = outputHandle.readDataToEndOfFile()
@@ -852,20 +892,16 @@ struct GitService: Sendable {
                     return
                 }
 
-                // 3. 安排超时：先温和终止，短暂宽限后强制清理。
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-                    guard process.isRunning else {
-                        return
-                    }
-                    state.markTimedOut()
+                // 3. 取消可能在注册与启动之间到达，启动后补一次检查。
+                if state.cancelled, process.isRunning {
                     process.terminate()
-                    let processID = process.processIdentifier
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
-                        if process.isRunning {
-                            Darwin.kill(processID, SIGKILL)
-                        }
-                    }
                 }
+
+                // 4. 安排超时：先温和终止，短暂宽限后强制清理。
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + timeout,
+                    execute: timeoutWorkItem
+                )
             }
         } onCancel: {
             state.markCancelled()

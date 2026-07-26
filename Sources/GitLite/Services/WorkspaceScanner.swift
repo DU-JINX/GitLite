@@ -103,6 +103,11 @@ struct WorkspaceScanner: Sendable {
         depth: Int,
         maximumDepth: Int
     ) -> RepositoryDiscoveryResult {
+        // 大目录树（尤其网络卷）的递归可能耗时较长，
+        // 每层响应一次任务取消，让用户切换工作区时能尽快中止。
+        guard !Task.isCancelled else {
+            return RepositoryDiscoveryResult(repositoryURLs: [], warnings: [])
+        }
         let gitMarker = directoryURL.appendingPathComponent(".git")
         if FileManager.default.fileExists(atPath: gitMarker.path) {
             return RepositoryDiscoveryResult(
@@ -138,13 +143,14 @@ struct WorkspaceScanner: Sendable {
                 continue
             }
             guard values.isDirectory == true,
-                  values.isHidden != true,
                   values.isSymbolicLink != true else {
                 continue
             }
-            // 命中跳过名单的目录先检查其本身是否就是仓库根，
-            // 避免名为 build、vendor 等的合法项目被静默忽略。
-            if skippedDirectoryNames.contains(childURL.lastPathComponent) {
+            // 隐藏目录和命中跳过名单的目录不再向下递归，但先检查其
+            // 本身是否就是仓库根，避免 .dotfiles、build、vendor 等
+            // 名称的合法仓库被静默忽略。
+            if values.isHidden == true
+                || skippedDirectoryNames.contains(childURL.lastPathComponent) {
                 let marker = childURL.appendingPathComponent(".git")
                 if FileManager.default.fileExists(atPath: marker.path) {
                     repositoryURLs.append(childURL)

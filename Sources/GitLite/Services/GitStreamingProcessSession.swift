@@ -231,19 +231,28 @@ final class GitStreamingProcessSession: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).asyncAfter(
             deadline: .now() + 0.5
         ) { [weak self] in
+            guard let self else {
+                return
+            }
             // 半秒后重新快照后代进程，降低 PID 复用误杀无关进程的概率：
             // 只有仍然存活且仍在原后代集合中的进程才会被强制终止。
             let survivingDescendants = Set(
-                self?.descendantProcessIDs(
+                self.descendantProcessIDs(
                     parentPID: processIDs.last ?? 0
-                ) ?? []
+                )
             )
-            for processID in processIDs where Darwin.kill(processID, 0) == 0 {
+            for processID in processIDs {
                 let isMainProcess = processID == processIDs.last
-                guard isMainProcess || survivingDescendants.contains(processID) else {
-                    continue
+                if isMainProcess {
+                    // Foundation 可能已回收主进程并复用其 PID，
+                    // 必须以 Process 自身状态为准，不能用 kill(0) 探测。
+                    if self.process.isRunning {
+                        Darwin.kill(processID, SIGKILL)
+                    }
+                } else if survivingDescendants.contains(processID),
+                          Darwin.kill(processID, 0) == 0 {
+                    Darwin.kill(processID, SIGKILL)
                 }
-                Darwin.kill(processID, SIGKILL)
             }
         }
     }
@@ -293,8 +302,9 @@ final class GitStreamingProcessSession: @unchecked Sendable {
             return ""
         }
 
-        // 1. 从末尾向前找最后一个首字节，判断收尾序列是否完整。
-        let buffer = [UInt8](bytes)
+        // 1. 只检查末尾至多 4 字节即可判断收尾序列是否完整，
+        //    避免为高吞吐输出整块复制字节数组。
+        let buffer = [UInt8](bytes.suffix(4))
         var incompleteTailCount = 0
         var scanIndex = buffer.count - 1
         var scannedContinuations = 0
@@ -344,7 +354,9 @@ final class GitStreamingProcessSession: @unchecked Sendable {
         to destination: inout Data
     ) {
         destination.append(data)
-        guard destination.count > maximumCapturedBytes else {
+        // 留出裁剪余量：超限后不必每个数据块都整体搬移 2 MB 缓冲，
+        // 只在累积超出余量时一次性裁回上限。
+        guard destination.count > maximumCapturedBytes + 512_000 else {
             return
         }
         destination = destination.suffix(maximumCapturedBytes)
@@ -437,10 +449,15 @@ final class GitStreamingProcessSession: @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
             let count = read(descriptor, &buffer, buffer.count)
-            guard count > 0 else {
-                break
+            if count > 0 {
+                consume(Data(bytes: buffer, count: count), isStandardError: isStandardError)
+                continue
             }
-            consume(Data(bytes: buffer, count: count), isStandardError: isStandardError)
+            // 被信号打断时重试，避免把 EINTR 当作管道读尽而丢数据。
+            if count == -1 && errno == EINTR {
+                continue
+            }
+            break
         }
     }
 

@@ -8,23 +8,28 @@ struct RepositoryContentView: View {
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
-        VStack(spacing: 0) {
-            Group {
-                if let repository = model.selectedRepository {
-                    switch model.activeTab {
-                    case .log:
-                        CompactCommitHistoryScreen(repository: repository)
-                    case .changes:
-                        CompactChangesScreen(repository: repository)
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                Group {
+                    if let repository = model.selectedRepository {
+                        switch model.activeTab {
+                        case .log:
+                            CompactCommitHistoryScreen(repository: repository)
+                        case .changes:
+                            CompactChangesScreen(repository: repository)
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // 终端面板始终挂载，收起状态由面板自身以 36 点标题栏呈现；
+                // 最大高度跟随内容区，保证工作区始终保留可见空间。
+                GitTerminalPanel(
+                    containerHeight: geometry.size.height
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // 终端面板始终挂载，收起状态由面板自身以 36 点标题栏呈现。
-            GitTerminalPanel()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(model.hasCustomBackground ? Color.clear : palette.background)
     }
 }
@@ -94,9 +99,13 @@ private struct CompactCommitHistoryScreen: View {
             || !model.logPathFilter.isEmpty
     }
 
-    /// 筛选生效时隐藏图谱，避免绘制无法闭合的轨道。
+    /// 筛选生效或倒序展示时隐藏图谱：筛选让提交不连续，
+    /// 而“最早在前”违反布局算法“子提交先于父提交出现”的前提，
+    /// 两种情况都会画出无法闭合的轨道。
     private var effectiveShowsGraph: Bool {
-        showsCommitGraph && !hasActiveLogFilters
+        showsCommitGraph
+            && !hasActiveLogFilters
+            && model.logSortOrder == .newestFirst
     }
 
     var body: some View {
@@ -427,9 +436,12 @@ private struct CompactCommitHistoryScreen: View {
     /// - Returns: 主题、作者和日期列标题。
     private func commitGroupHeader(palette: ThemePalette) -> some View {
         HStack(spacing: 8) {
-            Text("图谱")
-                .frame(width: effectiveShowsGraph ? graphWidth : 0, alignment: .leading)
-                .opacity(effectiveShowsGraph ? 1 : 0)
+            // 与行布局保持同构：隐藏图谱时整个列（含间距）一并移除，
+            // 否则标题会比行内容整体右移一个间距。
+            if effectiveShowsGraph {
+                Text("图谱")
+                    .frame(width: graphWidth, alignment: .leading)
+            }
             Text("主题")
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text("作者")
@@ -477,32 +489,40 @@ private struct CompactCommitHistoryScreen: View {
             // 每次 body 只读取一次过滤结果，避免在行循环中反复取值。
             let commits = model.filteredCommits
             let showsGraph = effectiveShowsGraph
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(
-                        Array(commits.enumerated()),
-                        id: \.element.id
-                    ) { index, commit in
-                        CompactCommitRow(
-                            commit: commit,
-                            graphIndex: index,
-                            isLast: index == commits.count - 1,
-                            isSelected: model.selectedCommitID == commit.id,
-                            isContainedInHead: model.details?
-                                .headReachableCommitIDs
-                                .contains(commit.id) ?? false,
-                            showsGraph: showsGraph,
-                            showsHash: showsCommitHash,
-                            graphLayout: graphLayouts[commit.id],
-                            graphWidth: graphWidth,
-                            onSelect: {
-                                model.selectCommit(commit)
+            let remoteNames = Set(repository.remoteNames)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(commits) { commit in
+                            CompactCommitRow(
+                                commit: commit,
+                                isSelected: model.selectedCommitID == commit.id,
+                                isContainedInHead: model.details?
+                                    .headReachableCommitIDs
+                                    .contains(commit.id) ?? false,
+                                showsGraph: showsGraph,
+                                showsHash: showsCommitHash,
+                                graphLayout: graphLayouts[commit.id],
+                                graphWidth: graphWidth,
+                                knownRemoteNames: remoteNames,
+                                onSelect: {
+                                    model.selectCommit(commit)
+                                }
+                            )
+                            .id(commit.id)
+                            .contextMenu {
+                                commitContextMenu(commit)
                             }
-                        )
-                        .contextMenu {
-                            commitContextMenu(commit)
                         }
                     }
+                }
+                .onChange(of: model.selectedCommitID) { _, newValue in
+                    // 让“定位修订/分支 Head”把目标提交滚动进视野；
+                    // anchor 传 nil 表示最小滚动，已可见时不产生跳动。
+                    guard let newValue else {
+                        return
+                    }
+                    proxy.scrollTo(newValue, anchor: nil)
                 }
             }
         }
@@ -700,45 +720,61 @@ private struct CompactChangesScreen: View {
     @State private var collapsedChangeGroupIDs: Set<String> = []
     @State private var amendCommit = false
     @State private var discardCandidate: WorkingTreeChange?
-    /// 已应用默认分组的仓库，避免每次切换页签都覆盖用户选择。
-    @State private var lastGroupingRepositoryID: RepositorySummary.ID?
+    /// 用户分组选择的持久化形式；页签切换会销毁视图，@State 无法保留。
+    @AppStorage("changesGroupingModes") private var storedGroupingModesRaw = "directory,module"
+    /// 分组选择所属的仓库；切换到新仓库时重新应用默认分组。
+    @AppStorage("changesGroupingRepositoryID") private var storedGroupingRepositoryID = ""
     @AppStorage("changesPaneWidth") private var storedChangesPaneWidth = 380.0
     /// 拖动期间实时更新的变更面板宽度，仅在拖动结束时写回持久化存储。
     @State private var changesPaneWidth = UserDefaults.standard
         .object(forKey: "changesPaneWidth") as? Double ?? 380.0
 
     private var sections: [IdeaChangeSection] {
-        let changes = model.filteredChanges
+        // 单次遍历完成四类分桶；一个文件可以同时出现在暂存与更改分组。
+        var staged: [WorkingTreeChange] = []
+        var changed: [WorkingTreeChange] = []
+        var untracked: [WorkingTreeChange] = []
+        var ignored: [WorkingTreeChange] = []
+        for change in model.filteredChanges {
+            if change.hasStagedChanges {
+                staged.append(change)
+            }
+            if change.isUntracked {
+                untracked.append(change)
+            } else if change.isIgnored {
+                ignored.append(change)
+            } else if change.hasUnstagedChanges {
+                changed.append(change)
+            }
+        }
         let candidates = [
             IdeaChangeSection(
                 id: "staged",
                 title: "已暂存",
                 icon: "checkmark.circle",
                 scope: .staged,
-                changes: changes.filter(\.hasStagedChanges)
+                changes: staged
             ),
             IdeaChangeSection(
                 id: "changed",
                 title: "更改",
                 icon: "pencil",
                 scope: .unstaged,
-                changes: changes.filter {
-                    !$0.isUntracked && !$0.isIgnored && $0.hasUnstagedChanges
-                }
+                changes: changed
             ),
             IdeaChangeSection(
                 id: "untracked",
                 title: "未进行版本管理的文件",
                 icon: "questionmark.circle",
                 scope: .unstaged,
-                changes: changes.filter(\.isUntracked)
+                changes: untracked
             ),
             IdeaChangeSection(
                 id: "ignored",
                 title: "忽略的文件",
                 icon: "eye.slash",
                 scope: .unstaged,
-                changes: changes.filter(\.isIgnored)
+                changes: ignored
             )
         ]
         return candidates.filter { !$0.changes.isEmpty }
@@ -823,15 +859,33 @@ private struct CompactChangesScreen: View {
         }
     }
 
-    /// 每个仓库只应用一次默认分组，保留用户在当前仓库的分组选择。
+    /// 每个仓库只应用一次默认分组；同仓库内（含页签往返）恢复用户选择。
     ///
     /// - Returns: 无返回值。
     private func enableDefaultGrouping() {
-        guard lastGroupingRepositoryID != repository.id else {
-            return
+        if storedGroupingRepositoryID == repository.id {
+            groupingModes = Set(
+                storedGroupingModesRaw
+                    .split(separator: ",")
+                    .compactMap { IdeaChangeGroupingMode(rawValue: String($0)) }
+            )
+        } else {
+            storedGroupingRepositoryID = repository.id
+            applyGroupingModes([.directory, .module])
         }
-        lastGroupingRepositoryID = repository.id
-        groupingModes = [.directory, .module]
+    }
+
+    /// 更新分组选择并持久化，保证页签切换后仍能恢复。
+    ///
+    /// - Parameter modes: 新的分组集合；空集合表示不分组。
+    /// - Returns: 无返回值。
+    private func applyGroupingModes(_ modes: Set<IdeaChangeGroupingMode>) {
+        groupingModes = modes
+        storedGroupingModesRaw = modes
+            .map(\.rawValue)
+            .sorted()
+            .joined(separator: ",")
+        storedGroupingRepositoryID = repository.id
     }
 
     /// 构建 GitLite 左侧变更与提交工具区。
@@ -891,7 +945,7 @@ private struct CompactChangesScreen: View {
             Menu {
                 Section("分组依据") {
                     Button {
-                        groupingModes.removeAll()
+                        applyGroupingModes([])
                     } label: {
                         Label(
                             "不分组",
@@ -986,11 +1040,13 @@ private struct CompactChangesScreen: View {
                 groupingModes.contains(option)
             },
             set: { isEnabled in
+                var modes = groupingModes
                 if isEnabled {
-                    groupingModes.insert(option)
+                    modes.insert(option)
                 } else {
-                    groupingModes.remove(option)
+                    modes.remove(option)
                 }
+                applyGroupingModes(modes)
             }
         )
     }
@@ -1646,6 +1702,8 @@ private struct CommitDecorationGroup: Identifiable {
 /// IDEA 风格的提交引用摘要，悬浮片刻后展示完整引用。
 private struct CompactCommitDecorationSummary: View {
     let decorations: [String]
+    /// 仓库已配置的远程名，用于区分 `origin/x` 与含斜杠的本地分支 `feature/x`。
+    let knownRemoteNames: Set<String>
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showsDetails = false
@@ -1667,7 +1725,7 @@ private struct CompactCommitDecorationSummary: View {
                 if !namesByKind[.tag, default: []].contains(tagName) {
                     namesByKind[.tag, default: []].append(tagName)
                 }
-            } else if decoration.contains("/") {
+            } else if isRemoteDecoration(decoration) {
                 if !namesByKind[.remote, default: []].contains(decoration) {
                     namesByKind[.remote, default: []].append(decoration)
                 }
@@ -1683,7 +1741,25 @@ private struct CompactCommitDecorationSummary: View {
         }
     }
 
-    private var summaryText: String {
+    /// 判断装饰是否为远程分支引用。
+    ///
+    /// 只有首段命中真实远程名才算远程，`feature/x` 这类含斜杠的
+    /// 本地分支不再被误判；远程列表为空时退回按斜杠判断。
+    ///
+    /// - Parameter decoration: `git log` 输出的引用装饰。
+    /// - Returns: 是否应归入远程分组。
+    private func isRemoteDecoration(_ decoration: String) -> Bool {
+        guard decoration.contains("/") else {
+            return false
+        }
+        guard !knownRemoteNames.isEmpty else {
+            return true
+        }
+        let firstComponent = decoration.split(separator: "/", maxSplits: 1)[0]
+        return knownRemoteNames.contains(String(firstComponent))
+    }
+
+    private func summaryText(for groups: [CommitDecorationGroup]) -> String {
         let headBranch = decorations.first { $0.hasPrefix("HEAD -> ") }?
             .replacingOccurrences(of: "HEAD -> ", with: "")
         let localNames = groups.first { $0.kind == .local }?.names ?? []
@@ -1739,7 +1815,9 @@ private struct CompactCommitDecorationSummary: View {
     }
 
     var body: some View {
+        // 分组推导涉及多次字符串解析，body 内只计算一次并向下传递。
         let palette = ThemePalette(scheme: colorScheme)
+        let groups = self.groups
         HStack(spacing: 5) {
             HStack(spacing: -4) {
                 ForEach(Array(groups.prefix(3).enumerated()), id: \.element.id) { index, group in
@@ -1750,7 +1828,7 @@ private struct CompactCommitDecorationSummary: View {
                         .zIndex(Double(groups.count - index))
                 }
             }
-            Text(summaryText)
+            Text(summaryText(for: groups))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(palette.secondaryText)
                 .lineLimit(1)
@@ -1769,11 +1847,18 @@ private struct CompactCommitDecorationSummary: View {
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .top
         ) {
-            decorationDetails(palette: palette)
+            decorationDetails(groups: groups, palette: palette)
                 .onHover { hovering in
                     isHoveringDetails = hovering
                     scheduleDetailsVisibilityUpdate()
                 }
+        }
+        .onChange(of: showsDetails) { _, isPresented in
+            // 弹窗被系统关闭（点击其他位置）时不会派发 onHover(false)，
+            // 这里统一复位悬浮标记，避免该行的自动收起从此失效。
+            if !isPresented {
+                isHoveringDetails = false
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
@@ -1785,9 +1870,14 @@ private struct CompactCommitDecorationSummary: View {
 
     /// 构建与 IDEA 一致的完整引用悬浮详情。
     ///
-    /// - Parameter palette: 当前主题颜色。
+    /// - Parameters:
+    ///   - groups: body 中已推导好的引用分组。
+    ///   - palette: 当前主题颜色。
     /// - Returns: 按 HEAD、本地、远程和标签分组的引用列表。
-    private func decorationDetails(palette: ThemePalette) -> some View {
+    private func decorationDetails(
+        groups: [CommitDecorationGroup],
+        palette: ThemePalette
+    ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             ForEach(groups) { group in
                 HStack(alignment: .top, spacing: 6) {
@@ -1854,14 +1944,13 @@ private struct CompactCommitDecorationSummary: View {
 /// IDEA 风格的单行提交记录。
 private struct CompactCommitRow: View {
     let commit: GitCommit
-    let graphIndex: Int
-    let isLast: Bool
     let isSelected: Bool
     let isContainedInHead: Bool
     let showsGraph: Bool
     let showsHash: Bool
     let graphLayout: CommitGraphLayout?
     let graphWidth: CGFloat
+    let knownRemoteNames: Set<String>
     let onSelect: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1870,13 +1959,10 @@ private struct CompactCommitRow: View {
         let palette = ThemePalette(scheme: colorScheme)
         HStack(spacing: 8) {
             if showsGraph {
-                CompactCommitGraphCell(
-                    commit: commit,
-                    graphIndex: graphIndex,
-                    isLast: isLast,
-                    layout: graphLayout
-                )
-                .frame(width: graphWidth)
+                CompactCommitGraphCell(layout: graphLayout)
+                    .frame(width: graphWidth)
+                    // 轨道数超过列宽上限时截掉溢出的线条，避免画进主题列。
+                    .clipped()
             }
 
             HStack(spacing: 6) {
@@ -1895,7 +1981,10 @@ private struct CompactCommitRow: View {
             .clipped()
 
             if !commit.decorations.isEmpty {
-                CompactCommitDecorationSummary(decorations: commit.decorations)
+                CompactCommitDecorationSummary(
+                    decorations: commit.decorations,
+                    knownRemoteNames: knownRemoteNames
+                )
             }
 
             Text(commit.author)
@@ -1958,9 +2047,6 @@ private struct CompactCommitRow: View {
 
 /// 提交图谱单元。
 private struct CompactCommitGraphCell: View {
-    let commit: GitCommit
-    let graphIndex: Int
-    let isLast: Bool
     let layout: CommitGraphLayout?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -2400,6 +2486,9 @@ private struct CompactDiffViewer: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .defaultScrollAnchor(.topLeading)
+                // 按“选中文件 + 范围”重建滚动视图：切换文件时回到顶部，
+                // 同一文件的静默刷新则保留当前滚动位置。
+                .id("\(model.selectedChangeID ?? "")|\(model.selectedChangeDiffScope.rawValue)")
             }
         }
         .background(model.hasCustomBackground ? Color.clear : palette.background)

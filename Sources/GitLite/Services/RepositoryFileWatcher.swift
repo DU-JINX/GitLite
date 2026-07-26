@@ -9,7 +9,9 @@ final class RepositoryFileWatcher: @unchecked Sendable {
         label: "cn.gitlite.repository-watcher",
         qos: .utility
     )
-    private static let queueKey = DispatchSpecificKey<Void>()
+    /// 队列归属标记：值为实例标识，避免多个监听器共用标记时
+    /// 在别的监听器队列上误判“已在自身队列”而跳过同步。
+    private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
     private var stream: FSEventStreamRef?
     private var contextInfo: UnsafeMutableRawPointer?
     private var pendingWorkItem: DispatchWorkItem?
@@ -31,7 +33,7 @@ final class RepositoryFileWatcher: @unchecked Sendable {
     ) {
         self.repositoryPath = repositoryPath
         self.eventHandler = eventHandler
-        eventQueue.setSpecific(key: Self.queueKey, value: ())
+        eventQueue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
     }
 
     /// 释放监听器时同步停止底层 FSEvents 流。
@@ -116,7 +118,7 @@ final class RepositoryFileWatcher: @unchecked Sendable {
     ///
     /// - Returns: 无返回值；已在事件队列上时直接清理，避免 sync 死锁。
     func stop() {
-        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+        if DispatchQueue.getSpecific(key: Self.queueKey) == ObjectIdentifier(self) {
             tearDownStream()
         } else {
             eventQueue.sync {
@@ -154,7 +156,13 @@ final class RepositoryFileWatcher: @unchecked Sendable {
     /// - Parameter path: FSEvents 报告的绝对路径。
     /// - Returns: 是否应当纳入刷新合并窗口。
     private func isRelevantEventPath(_ path: String) -> Bool {
-        let gitDirectoryPrefix = repositoryPath + "/.git"
+        // 前缀必须带斜杠（或与 .git 本身完全相等），
+        // 否则工作区顶层的 .gitmodules、.gitignore 会被误判为 .git 内部路径。
+        let gitDirectory = repositoryPath + "/.git"
+        if path == gitDirectory {
+            return true
+        }
+        let gitDirectoryPrefix = gitDirectory + "/"
         guard path.hasPrefix(gitDirectoryPrefix) else {
             // 工作区文件的变化永远相关。
             return true

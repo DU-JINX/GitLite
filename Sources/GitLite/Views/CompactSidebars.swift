@@ -120,12 +120,42 @@ struct CompactContextSidebarView: View {
         }
     }
 
+    /// 分支树构建输入的等值快照；任一项变化才重建树。
+    private struct BranchTreeCacheInputs: Equatable {
+        let localBranches: [GitBranch]
+        let remoteBranches: [GitBranch]
+        let groupsByDirectory: Bool
+        let favoriteBranchIDs: Set<String>
+        let repositoryID: String?
+    }
+
+    /// 缓存的分支树节点：树构建包含递归分组与本地化排序，
+    /// 只在输入变化时重建，避免每次 model 发布都全量重算。
+    @State private var cachedLocalTreeNodes: [BranchTreeNode] = []
+    @State private var cachedRemoteTreeNodes: [BranchTreeNode] = []
+
+    private var branchTreeCacheInputs: BranchTreeCacheInputs {
+        BranchTreeCacheInputs(
+            localBranches: visibleLocalBranches,
+            remoteBranches: visibleRemoteBranches,
+            groupsByDirectory: groupsBranchesByDirectory,
+            favoriteBranchIDs: model.favoriteBranchIDs,
+            repositoryID: model.selectedRepositoryID
+        )
+    }
+
     private var localTreeNodes: [BranchTreeNode] {
-        treeNodes(from: visibleLocalBranches)
+        cachedLocalTreeNodes
     }
 
     private var remoteTreeNodes: [BranchTreeNode] {
-        treeNodes(from: visibleRemoteBranches)
+        cachedRemoteTreeNodes
+    }
+
+    /// 按最新输入重建两棵分支树缓存。
+    private func rebuildBranchTrees() {
+        cachedLocalTreeNodes = treeNodes(from: visibleLocalBranches)
+        cachedRemoteTreeNodes = treeNodes(from: visibleRemoteBranches)
     }
 
     var body: some View {
@@ -175,7 +205,11 @@ struct CompactContextSidebarView: View {
         }
         .background(model.hasCustomBackground ? Color.clear : palette.panel)
         .onAppear {
+            rebuildBranchTrees()
             expandAllFoldersIfNeeded()
+        }
+        .onChange(of: branchTreeCacheInputs) { _, _ in
+            rebuildBranchTrees()
         }
         .onChange(of: model.selectedRepositoryID) { _, _ in
             resetDefaultExpansion()
@@ -681,8 +715,17 @@ struct CompactContextSidebarView: View {
         for node in nodes {
             switch node {
             case .branch(let branch):
+                // 目录分组开启时目录名提供上下文，只显示最后一段；
+                // 平铺模式必须保留完整名称，否则 feature/login 和
+                // hotfix/login 都会显示成 login。
                 rows.append(
-                    .branch(branch, displayName: node.sortName, depth: depth)
+                    .branch(
+                        branch,
+                        displayName: groupsBranchesByDirectory
+                            ? node.sortName
+                            : branch.name,
+                        depth: depth
+                    )
                 )
             case .folder(let id, let name, let children):
                 let folderID = (isRemote ? "remote:" : "local:") + id
