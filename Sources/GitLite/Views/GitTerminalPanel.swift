@@ -3,14 +3,15 @@ import SwiftUI
 
 /// 展示界面操作和手动 Git 命令的可折叠底部终端。
 struct GitTerminalPanel: View {
-    @Binding var isExpanded: Bool
-
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isInputFocused: Bool
+    @AppStorage("gitTerminalToolWindowExpanded") private var isExpanded = false
     @AppStorage("gitTerminalHeight") private var terminalHeight = 188.0
     @State private var dragStartHeight: Double?
-    @State private var isResizeHandleHovering = false
+    /// 拖动期间实时更新的终端高度，仅在拖动结束时写回持久化存储。
+    @State private var liveTerminalHeight: Double?
+    @State private var isResizeCursorPushed = false
 
     private let minimumTerminalHeight = 150.0
     private let maximumTerminalHeight = 640.0
@@ -19,7 +20,7 @@ struct GitTerminalPanel: View {
     private var currentTerminalHeight: CGFloat {
         CGFloat(
             min(
-                max(terminalHeight, minimumTerminalHeight),
+                max(liveTerminalHeight ?? terminalHeight, minimumTerminalHeight),
                 maximumTerminalHeight
             )
         )
@@ -263,7 +264,7 @@ struct GitTerminalPanel: View {
             .onChange(of: model.terminalEntries.last?.exitCode) { _, _ in
                 scrollToLatestEntry(using: proxy)
             }
-            .onChange(of: model.terminalEntries.last?.output) { _, _ in
+            .onChange(of: model.terminalEntries.last?.output.count) { _, _ in
                 scrollToLatestEntry(using: proxy)
             }
         }
@@ -292,13 +293,12 @@ struct GitTerminalPanel: View {
                     .foregroundStyle(terminalAccent)
 
                 if !entry.output.isEmpty {
-                    Text(entry.output)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(
-                            entry.exitCode == nil || entry.exitCode == 0
-                                ? terminalPrimaryText
-                                : terminalDanger
-                        )
+                    GitTerminalEntryOutputView(
+                        output: entry.output,
+                        textColor: entry.exitCode == nil || entry.exitCode == 0
+                            ? terminalPrimaryText
+                            : terminalDanger
+                    )
                 }
 
                 if entry.isRunning {
@@ -306,13 +306,9 @@ struct GitTerminalPanel: View {
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(terminalSecondaryText)
                 } else if entry.output.isEmpty {
-                    Text(entry.output)
+                    Text("(无输出)")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(
-                            entry.exitCode == 0
-                                ? terminalPrimaryText
-                                : terminalDanger
-                        )
+                        .foregroundStyle(terminalSecondaryText)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -426,17 +422,21 @@ struct GitTerminalPanel: View {
         }
         let startHeight = dragStartHeight ?? terminalHeight
         let proposedHeight = startHeight - Double(value.translation.height)
-        terminalHeight = min(
+        liveTerminalHeight = min(
             max(proposedHeight, minimumTerminalHeight),
             maximumTerminalHeight
         )
     }
 
-    /// 完成终端高度调整并清除本轮拖动基准。
+    /// 完成终端高度调整，写回持久化存储并清除本轮拖动基准。
     ///
     /// - Parameter value: 已结束的拖动手势状态。
     /// - Returns: 无返回值。
     private func finishTerminalResize(_ value: DragGesture.Value) {
+        if let liveTerminalHeight {
+            terminalHeight = liveTerminalHeight
+        }
+        liveTerminalHeight = nil
         dragStartHeight = nil
     }
 
@@ -445,14 +445,18 @@ struct GitTerminalPanel: View {
     /// - Parameter hovering: 鼠标当前是否位于终端顶部抓手。
     /// - Returns: 无返回值。
     private func updateResizeCursor(_ hovering: Bool) {
-        guard hovering != isResizeHandleHovering else {
-            return
-        }
-        isResizeHandleHovering = hovering
         if hovering {
+            guard !isResizeCursorPushed else {
+                return
+            }
             NSCursor.resizeUpDown.push()
+            isResizeCursorPushed = true
         } else {
+            guard isResizeCursorPushed else {
+                return
+            }
             NSCursor.pop()
+            isResizeCursorPushed = false
         }
     }
 
@@ -460,10 +464,10 @@ struct GitTerminalPanel: View {
     ///
     /// - Returns: 无返回值。
     private func resetResizeCursor() {
-        guard isResizeHandleHovering else {
+        guard isResizeCursorPushed else {
             return
         }
-        isResizeHandleHovering = false
+        isResizeCursorPushed = false
         NSCursor.pop()
     }
 
@@ -475,8 +479,46 @@ struct GitTerminalPanel: View {
         guard let lastEntryID = model.terminalEntries.last?.id else {
             return
         }
-        withAnimation(.easeOut(duration: 0.12)) {
-            proxy.scrollTo(lastEntryID, anchor: .bottom)
+        // 流式输出期间直接跳转，避免动画滚动叠加造成卡顿。
+        proxy.scrollTo(lastEntryID, anchor: .bottom)
+    }
+}
+
+/// 单条终端记录的输出行标识。
+private struct GitTerminalOutputLine: Identifiable {
+    let id: Int
+    let text: String
+}
+
+/// 将命令输出按行缓存并懒加载渲染，避免每个流式片段重排整段文本。
+private struct GitTerminalEntryOutputView: View {
+    let output: String
+    let textColor: Color
+
+    @State private var lines: [GitTerminalOutputLine] = []
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(lines) { line in
+                Text(line.text.isEmpty ? " " : line.text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(textColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
+        .onAppear(perform: rebuildLines)
+        .onChange(of: output.count) { _, _ in
+            rebuildLines()
+        }
+    }
+
+    /// 在输出长度变化时重新拆分行缓存。
+    ///
+    /// - Returns: 无返回值。
+    private func rebuildLines() {
+        lines = output
+            .components(separatedBy: .newlines)
+            .enumerated()
+            .map { GitTerminalOutputLine(id: $0.offset, text: $0.element) }
     }
 }

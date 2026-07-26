@@ -39,10 +39,19 @@ struct WorkspaceScanner: Sendable {
         )
 
         // 3. 并发读取真实 Git 概要，并保留每个失败目录的真实错误。
+        //    并发数设置上限：每个概要内部会串行执行多条 Git 命令，
+        //    无上限的并发会在大工作区里同时压满进程与线程资源。
         var summaries: [RepositorySummary] = []
         var warnings = discovery.warnings
+        let maximumConcurrentReads = 4
         await withTaskGroup(of: RepositorySummaryReadResult.self) { group in
-            for repositoryURL in discovery.repositoryURLs {
+            var pendingURLs = discovery.repositoryURLs.makeIterator()
+            var inFlight = 0
+            func addNextTask() {
+                guard let repositoryURL = pendingURLs.next() else {
+                    return
+                }
+                inFlight += 1
                 group.addTask {
                     do {
                         return .success(
@@ -55,13 +64,21 @@ struct WorkspaceScanner: Sendable {
                     }
                 }
             }
-            for await result in group {
+            for _ in 0..<maximumConcurrentReads {
+                addNextTask()
+            }
+            while inFlight > 0 {
+                guard let result = await group.next() else {
+                    break
+                }
+                inFlight -= 1
                 switch result {
                 case .success(let summary):
                     summaries.append(summary)
                 case .failure(let warning):
                     warnings.append(warning)
                 }
+                addNextTask()
             }
         }
 
@@ -122,8 +139,16 @@ struct WorkspaceScanner: Sendable {
             }
             guard values.isDirectory == true,
                   values.isHidden != true,
-                  values.isSymbolicLink != true,
-                  !skippedDirectoryNames.contains(childURL.lastPathComponent) else {
+                  values.isSymbolicLink != true else {
+                continue
+            }
+            // 命中跳过名单的目录先检查其本身是否就是仓库根，
+            // 避免名为 build、vendor 等的合法项目被静默忽略。
+            if skippedDirectoryNames.contains(childURL.lastPathComponent) {
+                let marker = childURL.appendingPathComponent(".git")
+                if FileManager.default.fileExists(atPath: marker.path) {
+                    repositoryURLs.append(childURL)
+                }
                 continue
             }
             let childResult = discoverRepositories(

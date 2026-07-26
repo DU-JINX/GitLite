@@ -39,6 +39,21 @@ private indirect enum BranchTreeNode: Identifiable {
     }
 }
 
+/// 分支树在当前展开状态下压平后的可见行。
+private enum BranchTreeVisibleRow: Identifiable {
+    case branch(GitBranch, displayName: String, depth: Int)
+    case folder(folderID: String, name: String, depth: Int)
+
+    var id: String {
+        switch self {
+        case .branch(let branch, _, _):
+            return "branch:\(branch.id)"
+        case .folder(let folderID, _, _):
+            return folderID
+        }
+    }
+}
+
 /// 提交与变更页面共用的 IDEA 风格分支侧栏。
 struct CompactContextSidebarView: View {
     let isCollapsed: Bool
@@ -394,7 +409,7 @@ struct CompactContextSidebarView: View {
             )
 
             CompactSidebarRailButton(
-                icon: "arrow.clockwise",
+                icon: "gearshape",
                 helpText: "分支窗格设置",
                 isEnabled: true,
                 palette: palette
@@ -525,8 +540,14 @@ struct CompactContextSidebarView: View {
                 showsLocalBranches.toggle()
             }
             if localBranchesAreVisible {
-                ForEach(localTreeNodes) { node in
-                    branchTreeNode(node, isRemote: false, depth: 0)
+                ForEach(
+                    visibleBranchRows(
+                        from: localTreeNodes,
+                        isRemote: false,
+                        depth: 0
+                    )
+                ) { row in
+                    branchTreeRow(row, palette: palette)
                 }
             }
         }
@@ -546,8 +567,14 @@ struct CompactContextSidebarView: View {
                 showsRemoteBranches.toggle()
             }
             if remoteBranchesAreVisible {
-                ForEach(remoteTreeNodes) { node in
-                    branchTreeNode(node, isRemote: true, depth: 0)
+                ForEach(
+                    visibleBranchRows(
+                        from: remoteTreeNodes,
+                        isRemote: true,
+                        depth: 0
+                    )
+                ) { row in
+                    branchTreeRow(row, palette: palette)
                 }
             }
         }
@@ -638,98 +665,112 @@ struct CompactContextSidebarView: View {
         .accessibilityLabel("\(title)，\(count) 个条目")
     }
 
-    /// 递归构建分支树中的分支或目录。
+    /// 按当前展开状态把分支树压平成稳定标识的可见行。
     ///
     /// - Parameters:
-    ///   - node: 当前需要展示的分支树节点。
+    ///   - nodes: 当前层级的分支树节点。
     ///   - isRemote: 当前节点是否属于远程树。
-    ///   - depth: 节点在分组标题下的目录深度。
-    /// - Returns: 分支行或可继续展开的目录行。
-    private func branchTreeNode(
-        _ node: BranchTreeNode,
+    ///   - depth: 当前层级在分组标题下的目录深度。
+    /// - Returns: 可交给单个 ForEach 渲染的可见行数组。
+    private func visibleBranchRows(
+        from nodes: [BranchTreeNode],
         isRemote: Bool,
         depth: Int
-    ) -> AnyView {
-        switch node {
-        case .branch(let branch):
-            return AnyView(
-                branchRow(
-                    branch,
-                    displayName: node.sortName,
-                    indent: depth + 1
+    ) -> [BranchTreeVisibleRow] {
+        var rows: [BranchTreeVisibleRow] = []
+        for node in nodes {
+            switch node {
+            case .branch(let branch):
+                rows.append(
+                    .branch(branch, displayName: node.sortName, depth: depth)
                 )
-            )
-        case .folder(let id, let name, let children):
-            return AnyView(
-                branchFolderSection(
-                    id: id,
-                    name: name,
-                    children: children,
-                    isRemote: isRemote,
-                    depth: depth
+            case .folder(let id, let name, let children):
+                let folderID = (isRemote ? "remote:" : "local:") + id
+                rows.append(
+                    .folder(folderID: folderID, name: name, depth: depth)
                 )
+                let isExpanded = expandedFolders.contains(folderID)
+                    || !model.branchSearch.isEmpty
+                if isExpanded {
+                    rows.append(
+                        contentsOf: visibleBranchRows(
+                            from: children,
+                            isRemote: isRemote,
+                            depth: depth + 1
+                        )
+                    )
+                }
+            }
+        }
+        return rows
+    }
+
+    /// 渲染压平后的分支行或目录行。
+    ///
+    /// - Parameters:
+    ///   - row: 需要渲染的可见行。
+    ///   - palette: 当前主题颜色。
+    /// - Returns: 分支行或可折叠目录标题行。
+    @ViewBuilder
+    private func branchTreeRow(
+        _ row: BranchTreeVisibleRow,
+        palette: ThemePalette
+    ) -> some View {
+        switch row {
+        case .branch(let branch, let displayName, let depth):
+            branchRow(branch, displayName: displayName, indent: depth + 1)
+        case .folder(let folderID, let name, let depth):
+            branchFolderHeader(
+                folderID: folderID,
+                name: name,
+                depth: depth,
+                palette: palette
             )
         }
     }
 
-    /// 构建目录分组及其中的分支条目。
+    /// 构建可点击展开或收起的目录标题行。
     ///
     /// - Parameters:
-    ///   - id: 目录在分支引用中的完整路径。
+    ///   - folderID: 含本地或远程前缀的目录展开状态标识。
     ///   - name: 当前层显示的目录名称。
-    ///   - children: 当前目录下的分支和子目录。
-    ///   - isRemote: 是否为远程目录。
     ///   - depth: 当前目录在分组标题下的深度。
-    /// - Returns: 可折叠目录视图。
-    private func branchFolderSection(
-        id: String,
+    ///   - palette: 当前主题颜色。
+    /// - Returns: 可折叠目录标题视图。
+    private func branchFolderHeader(
+        folderID: String,
         name: String,
-        children: [BranchTreeNode],
-        isRemote: Bool,
-        depth: Int
-    ) -> AnyView {
-        let folderID = (isRemote ? "remote:" : "local:") + id
-        let isExpanded = expandedFolders.contains(folderID) || !model.branchSearch.isEmpty
-        return AnyView(
-            VStack(spacing: 0) {
-                Button {
-                    if expandedFolders.contains(folderID) {
-                        expandedFolders.remove(folderID)
-                    } else {
-                        expandedFolders.insert(folderID)
-                    }
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
-                            .frame(width: 10)
-                        Image(systemName: "folder")
-                            .font(.system(size: 11))
-                            .frame(width: 15)
-                        Text(name)
-                            .font(.system(size: 13, design: .monospaced))
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.leading, CGFloat(8 + (depth + 1) * 14))
-                    .padding(.trailing, 8)
-                    .frame(height: 27)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(ThemePalette(scheme: colorScheme).secondaryText)
-
-                if isExpanded {
-                    ForEach(children) { child in
-                        branchTreeNode(
-                            child,
-                            isRemote: isRemote,
-                            depth: depth + 1
-                        )
-                    }
-                }
+        depth: Int,
+        palette: ThemePalette
+    ) -> some View {
+        let isExpanded = expandedFolders.contains(folderID)
+            || !model.branchSearch.isEmpty
+        return Button {
+            if expandedFolders.contains(folderID) {
+                expandedFolders.remove(folderID)
+            } else {
+                expandedFolders.insert(folderID)
             }
-        )
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .frame(width: 10)
+                Image(systemName: "folder")
+                    .font(.system(size: 11))
+                    .frame(width: 15)
+                Text(name)
+                    .font(.system(size: 13, design: .monospaced))
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.leading, CGFloat(8 + (depth + 1) * 14))
+            .padding(.trailing, 8)
+            .frame(height: 27)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(palette.secondaryText)
     }
 
     /// 构建可选择但不会立即切换的分支行。

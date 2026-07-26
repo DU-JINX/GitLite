@@ -270,15 +270,6 @@ struct RepositoryListSidebarView: View {
         let normalizedComponents = components.map {
             String($0).lowercased()
         }
-        if normalizedComponents.starts(with: ["s", "ai"]) {
-            return "S-AI"
-        }
-        let aliases = [
-            "manager": "MGR",
-            "openservice": "OPEN",
-            "original": "ORG",
-            "s5000ai": "S5"
-        ]
         let genericComponents = Set([
             "api",
             "agent",
@@ -290,9 +281,6 @@ struct RepositoryListSidebarView: View {
             .reversed()
             .first { !genericComponents.contains($0) }
             ?? normalizedComponents[0]
-        if let alias = aliases[keywordComponent] {
-            return alias
-        }
         return String(keywordComponent.prefix(4)).uppercased()
     }
 

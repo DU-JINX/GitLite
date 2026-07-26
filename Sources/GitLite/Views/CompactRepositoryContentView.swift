@@ -5,8 +5,6 @@ import SwiftUI
 struct RepositoryContentView: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage("gitTerminalToolWindowExpanded")
-    private var isTerminalExpanded = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -23,9 +21,8 @@ struct RepositoryContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if isTerminalExpanded {
-                GitTerminalPanel(isExpanded: $isTerminalExpanded)
-            }
+            // 终端面板始终挂载，收起状态由面板自身以 36 点标题栏呈现。
+            GitTerminalPanel()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(model.hasCustomBackground ? Color.clear : palette.background)
@@ -80,14 +77,26 @@ private struct CompactCommitHistoryScreen: View {
     @State private var cherryPickCandidate: GitCommit?
     @State private var revertCandidate: GitCommit?
     @State private var checkoutCandidate: GitCommit?
-
-    private var graphLayouts: [String: CommitGraphLayout] {
-        buildGraphLayouts(for: model.filteredCommits)
-    }
+    /// 按提交列表缓存的拓扑布局，仅在过滤后的提交集合变化时重建。
+    @State private var graphLayouts: [String: CommitGraphLayout] = [:]
+    /// 缓存布局中的最大轨道数，用于计算图谱列宽。
+    @State private var maximumLaneCount = 1
 
     private var graphWidth: CGFloat {
-        let maximumLaneCount = graphLayouts.values.map(\.laneCount).max() ?? 1
-        return min(88, max(38, CGFloat(maximumLaneCount * 11 + 16)))
+        min(88, max(38, CGFloat(maximumLaneCount * 11 + 16)))
+    }
+
+    /// 判断是否存在会让提交列表不连续的客户端筛选。
+    private var hasActiveLogFilters: Bool {
+        !model.commitSearch.isEmpty
+            || model.logAuthorFilter != nil
+            || model.logDateFilter != .all
+            || !model.logPathFilter.isEmpty
+    }
+
+    /// 筛选生效时隐藏图谱，避免绘制无法闭合的轨道。
+    private var effectiveShowsGraph: Bool {
+        showsCommitGraph && !hasActiveLogFilters
     }
 
     var body: some View {
@@ -99,6 +108,12 @@ private struct CompactCommitHistoryScreen: View {
             commitFilterBar(palette: palette)
             commitGroupHeader(palette: palette)
             commitList(palette: palette)
+        }
+        .onAppear {
+            rebuildGraphLayouts(for: model.filteredCommits)
+        }
+        .onChange(of: model.filteredCommits.map(\.id)) { _, _ in
+            rebuildGraphLayouts(for: model.filteredCommits)
         }
         .sheet(item: $namePrompt) { prompt in
             CompactNamePromptSheet(
@@ -171,46 +186,6 @@ private struct CompactCommitHistoryScreen: View {
             }
         } message: { commit in
             Text("\(commit.shortHash) \(commit.subject)")
-        }
-    }
-
-    /// 构建日志页签右侧的仓库同步操作。
-    ///
-    /// - Returns: 仓库同步图标区。
-    private var headerActions: some View {
-        HStack(spacing: 6) {
-            Button {
-                model.reloadLog()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.plain)
-            .help("刷新日志")
-            .accessibilityLabel("刷新日志")
-            .disabled(model.isLoadingLog)
-
-            Menu {
-                Button("获取 Fetch") {
-                    model.fetchSelectedRepository()
-                }
-                Button("拉取并变基 Pull") {
-                    model.pullSelectedRepository()
-                }
-                .disabled(repository.isDetached)
-                Button(repository.ahead > 0 ? "推送 \(repository.ahead) 个提交" : "推送 Push") {
-                    model.pushSelectedRepository()
-                }
-                .disabled(repository.isDetached)
-                Divider()
-                Button("刷新仓库状态") {
-                    model.refreshSelectedRepository()
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-            }
-            .menuStyle(.borderlessButton)
-            .help("更多仓库操作")
-            .accessibilityLabel("更多仓库操作")
         }
     }
 
@@ -453,8 +428,8 @@ private struct CompactCommitHistoryScreen: View {
     private func commitGroupHeader(palette: ThemePalette) -> some View {
         HStack(spacing: 8) {
             Text("图谱")
-                .frame(width: showsCommitGraph ? graphWidth : 0, alignment: .leading)
-                .opacity(showsCommitGraph ? 1 : 0)
+                .frame(width: effectiveShowsGraph ? graphWidth : 0, alignment: .leading)
+                .opacity(effectiveShowsGraph ? 1 : 0)
             Text("主题")
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text("作者")
@@ -499,21 +474,24 @@ private struct CompactCommitHistoryScreen: View {
             )
             .font(.system(size: 14))
         } else {
+            // 每次 body 只读取一次过滤结果，避免在行循环中反复取值。
+            let commits = model.filteredCommits
+            let showsGraph = effectiveShowsGraph
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(
-                        Array(model.filteredCommits.enumerated()),
+                        Array(commits.enumerated()),
                         id: \.element.id
                     ) { index, commit in
                         CompactCommitRow(
                             commit: commit,
                             graphIndex: index,
-                            isLast: index == model.filteredCommits.count - 1,
+                            isLast: index == commits.count - 1,
                             isSelected: model.selectedCommitID == commit.id,
                             isContainedInHead: model.details?
                                 .headReachableCommitIDs
                                 .contains(commit.id) ?? false,
-                            showsGraph: showsCommitGraph,
+                            showsGraph: showsGraph,
                             showsHash: showsCommitHash,
                             graphLayout: graphLayouts[commit.id],
                             graphWidth: graphWidth,
@@ -579,6 +557,16 @@ private struct CompactCommitHistoryScreen: View {
     private func copyToPasteboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// 重建拓扑布局缓存与最大轨道数，仅在提交集合变化时调用。
+    ///
+    /// - Parameter commits: 当前过滤和排序后的提交列表。
+    /// - Returns: 无返回值。
+    private func rebuildGraphLayouts(for commits: [GitCommit]) {
+        let layouts = buildGraphLayouts(for: commits)
+        graphLayouts = layouts
+        maximumLaneCount = layouts.values.map(\.laneCount).max() ?? 1
     }
 
     /// 根据提交父子关系生成稳定的多轨道拓扑布局。
@@ -712,7 +700,12 @@ private struct CompactChangesScreen: View {
     @State private var collapsedChangeGroupIDs: Set<String> = []
     @State private var amendCommit = false
     @State private var discardCandidate: WorkingTreeChange?
-    @AppStorage("changesPaneWidth") private var changesPaneWidth = 380.0
+    /// 已应用默认分组的仓库，避免每次切换页签都覆盖用户选择。
+    @State private var lastGroupingRepositoryID: RepositorySummary.ID?
+    @AppStorage("changesPaneWidth") private var storedChangesPaneWidth = 380.0
+    /// 拖动期间实时更新的变更面板宽度，仅在拖动结束时写回持久化存储。
+    @State private var changesPaneWidth = UserDefaults.standard
+        .object(forKey: "changesPaneWidth") as? Double ?? 380.0
 
     private var sections: [IdeaChangeSection] {
         let changes = model.filteredChanges
@@ -766,12 +759,12 @@ private struct CompactChangesScreen: View {
                     0,
                     min(720, geometry.size.width - 9)
                 )
-                let storedChangesWidth = CGFloat(changesPaneWidth)
-                let currentChangesWidth = storedChangesWidth < 110
+                let liveChangesWidth = CGFloat(changesPaneWidth)
+                let currentChangesWidth = liveChangesWidth < 110
                     ? 0
                     : min(
                         maximumChangesWidth,
-                        max(0, storedChangesWidth)
+                        max(0, liveChangesWidth)
                     )
                 HStack(spacing: 0) {
                     commitToolWindow(palette: palette)
@@ -786,7 +779,10 @@ private struct CompactChangesScreen: View {
                         minimumLeadingWidth: 0,
                         maximumLeadingWidth: maximumChangesWidth,
                         defaultLeadingWidth: 380,
-                        collapseThreshold: 110
+                        collapseThreshold: 110,
+                        onDragEnded: {
+                            storedChangesPaneWidth = changesPaneWidth
+                        }
                     )
 
                     VStack(spacing: 0) {
@@ -822,12 +818,19 @@ private struct CompactChangesScreen: View {
             )
         }
         .onAppear(perform: enableDefaultGrouping)
+        .onChange(of: repository.id) { _, _ in
+            enableDefaultGrouping()
+        }
     }
 
-    /// 每次进入变更页时默认启用目录和模块分组。
+    /// 每个仓库只应用一次默认分组，保留用户在当前仓库的分组选择。
     ///
     /// - Returns: 无返回值。
     private func enableDefaultGrouping() {
+        guard lastGroupingRepositoryID != repository.id else {
+            return
+        }
+        lastGroupingRepositoryID = repository.id
         groupingModes = [.directory, .module]
     }
 
@@ -1544,271 +1547,6 @@ private struct CompactChangesScreen: View {
     }
 }
 
-#if false
-/// 已从产品中移除的旧命令中心，仅保留在条件编译区方便对照历史。
-private struct CompactCommandCenterScreen: View {
-    let repository: RepositorySummary
-
-    @EnvironmentObject private var model: AppViewModel
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isConfirmingDestructiveCommand = false
-    @State private var isOutputOpen = false
-
-    private var filteredPresets: [CompactGitCommandPreset] {
-        let categoryPresets = CompactGitCommandCatalog.presets.filter {
-            $0.category == model.commandCategory
-        }
-        let search = model.commandInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !search.isEmpty else {
-            return categoryPresets
-        }
-        return categoryPresets.filter {
-            $0.title.localizedCaseInsensitiveContains(search)
-                || $0.description.localizedCaseInsensitiveContains(search)
-                || $0.command.localizedCaseInsensitiveContains(search)
-        }
-    }
-
-    var body: some View {
-        let palette = ThemePalette(scheme: colorScheme)
-        VStack(spacing: 0) {
-            CompactPageHeader(
-                title: "命令中心",
-                subtitle: "搜索命令，确认作用域后执行",
-                statusColor: palette.success,
-                actions: commandScopeBadge(palette: palette)
-            )
-            commandSearchBar(palette: palette)
-            commandGroupHeader(palette: palette)
-            commandList(palette: palette)
-            executionSafetyCallout(palette: palette)
-            commandStatusBar(palette: palette)
-        }
-        .sheet(isPresented: $isOutputOpen) {
-            CompactCommandOutputSheet()
-                .environmentObject(model)
-        }
-        .alert("确认执行高风险 Git 命令？", isPresented: $isConfirmingDestructiveCommand) {
-            Button("取消", role: .cancel) {}
-            Button("仍然执行", role: .destructive) {
-                _ = model.runCommandInput(confirmed: true)
-                isOutputOpen = true
-            }
-        } message: {
-            Text("该命令可能覆盖工作区、删除引用或清理文件。请确认你理解它的影响。")
-        }
-    }
-
-    /// 构建当前命令作用域。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 仓库和分支作用域徽标。
-    private func commandScopeBadge(palette: ThemePalette) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "folder.badge.gearshape")
-                .foregroundStyle(palette.accent)
-            Text(repository.name)
-                .font(.system(size: 14, weight: .semibold))
-            Text(repository.currentBranch)
-                .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.accent)
-        }
-        .foregroundStyle(palette.secondaryText)
-        .padding(.horizontal, 12)
-        .frame(height: 36)
-        .background(palette.elevatedBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 9))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .stroke(palette.border, lineWidth: 1)
-        )
-    }
-
-    /// 构建命令搜索和运行入口。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 命令输入视图。
-    private func commandSearchBar(palette: ThemePalette) -> some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                TextField(
-                    "搜索或输入 Git 命令，例如 git rebase --continue",
-                    text: $model.commandInput
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 16, design: .monospaced))
-                .foregroundStyle(palette.primaryText)
-                .onSubmit {
-                    executeCommand()
-                }
-                Text("⌘ K")
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.tertiaryText)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .background(palette.selection)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 46)
-            .background(palette.elevatedBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(palette.accent.opacity(0.55), lineWidth: 1)
-            )
-
-            Button {
-                executeCommand()
-            } label: {
-                Label("运行", systemImage: "play.fill")
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(
-                model.commandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || model.isRunningCommand
-            )
-        }
-        .padding(.horizontal, 24)
-        .frame(height: 70)
-    }
-
-    /// 构建当前命令分类标题。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 命令分组标题视图。
-    private func commandGroupHeader(palette: ThemePalette) -> some View {
-        HStack {
-            Text(model.commandCategory.title)
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(palette.secondaryText)
-            Spacer()
-            Text("点击命令填入输入框")
-                .font(.system(size: 14))
-                .foregroundStyle(palette.tertiaryText)
-        }
-        .padding(.horizontal, 24)
-        .frame(height: 42)
-        .background(palette.elevatedBackground)
-        .overlay(alignment: .top) {
-            ThemeDivider()
-        }
-        .overlay(alignment: .bottom) {
-            ThemeDivider()
-        }
-    }
-
-    /// 构建当前分类的命令列表。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 命令列表或搜索空状态。
-    @ViewBuilder
-    private func commandList(palette: ThemePalette) -> some View {
-        if filteredPresets.isEmpty {
-            ContentUnavailableView(
-                "没有匹配的快捷命令",
-                systemImage: "terminal",
-                description: Text("仍可直接运行输入框中的任意 Git 子命令。")
-            )
-            .font(.system(size: 16))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(filteredPresets) { preset in
-                        CompactCommandRow(
-                            preset: preset,
-                            isSelected: model.commandInput == preset.command,
-                            onSelect: {
-                                model.commandInput = preset.command
-                            },
-                            onRun: {
-                                model.commandInput = preset.command
-                                executeCommand()
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    /// 构建命令执行前的安全提示。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 安全提示视图。
-    private func executionSafetyCallout(palette: ThemePalette) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "checkmark.shield")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(palette.success)
-                .frame(width: 36, height: 36)
-                .background(palette.success.opacity(0.13))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            VStack(alignment: .leading, spacing: 4) {
-                Text("运行前先确认")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(palette.primaryText)
-                Text("显示真实命令、仓库和分支；危险操作需要二次确认")
-                    .font(.system(size: 14))
-                    .foregroundStyle(palette.tertiaryText)
-            }
-            Spacer()
-            Button("查看输出") {
-                isOutputOpen = true
-            }
-            .buttonStyle(QuietButtonStyle())
-        }
-        .padding(.horizontal, 24)
-        .frame(height: 70)
-        .background(palette.elevatedBackground)
-        .overlay(alignment: .top) {
-            ThemeDivider()
-        }
-        .overlay(alignment: .bottom) {
-            ThemeDivider()
-        }
-    }
-
-    /// 构建命令中心底部状态。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 命令中心状态视图。
-    private func commandStatusBar(palette: ThemePalette) -> some View {
-        HStack(spacing: 8) {
-            Text("\(filteredPresets.count) 个快捷入口 · 可输入任意 Git 子命令")
-            Spacer()
-            if model.isRunningCommand {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                Circle()
-                    .fill(palette.success)
-                    .frame(width: 7, height: 7)
-            }
-            Text(model.isRunningCommand ? "正在执行" : "直接调用系统 Git")
-        }
-        .font(.system(size: 14))
-        .foregroundStyle(palette.secondaryText)
-        .padding(.horizontal, 24)
-        .frame(height: 44)
-    }
-
-    /// 执行当前命令，并在需要时打开高风险确认。
-    ///
-    /// - Returns: 无返回值。
-    private func executeCommand() {
-        isConfirmingDestructiveCommand = model.runCommandInput()
-        if !isConfirmingDestructiveCommand {
-            isOutputOpen = true
-        }
-    }
-}
-#endif
-
 /// 提交与变更的统一页签。
 private struct CompactWorkspaceTabs<Actions: View>: View {
     let actions: Actions
@@ -1905,12 +1643,15 @@ private struct CommitDecorationGroup: Identifiable {
     var id: String { kind.id }
 }
 
-/// IDEA 风格的提交引用摘要，悬浮时立即展示完整引用。
+/// IDEA 风格的提交引用摘要，悬浮片刻后展示完整引用。
 private struct CompactCommitDecorationSummary: View {
     let decorations: [String]
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showsDetails = false
+    @State private var isHoveringSummary = false
+    @State private var isHoveringDetails = false
+    @State private var hoverTask: Task<Void, Never>?
 
     private var groups: [CommitDecorationGroup] {
         var namesByKind: [CommitDecorationKind: [String]] = [:]
@@ -1948,17 +1689,13 @@ private struct CompactCommitDecorationSummary: View {
         let localNames = groups.first { $0.kind == .local }?.names ?? []
         let remoteNames = groups.first { $0.kind == .remote }?.names ?? []
         if let headBranch {
-            if let matchingRemote = remoteNames.first(where: {
-                $0.split(separator: "/").last.map(String.init) == headBranch
-            }), let remoteName = matchingRemote.split(separator: "/").first {
+            if let remoteName = pairedRemoteName(in: remoteNames, for: headBranch) {
                 return "\(remoteName) & \(headBranch)"
             }
             return headBranch
         }
         if let localName = localNames.first {
-            if let matchingRemote = remoteNames.first(where: {
-                $0.split(separator: "/").last.map(String.init) == localName
-            }), let remoteName = matchingRemote.split(separator: "/").first {
+            if let remoteName = pairedRemoteName(in: remoteNames, for: localName) {
                 return "\(remoteName) & \(localName)"
             }
             return localNames.prefix(2).joined(separator: " & ")
@@ -1973,6 +1710,32 @@ private struct CompactCommitDecorationSummary: View {
             .filter { $0.kind == .tag }
             .flatMap(\.names)
         return visibleNames.prefix(2).joined(separator: " & ")
+    }
+
+    /// 在远程分支全名中查找与本地分支配对的远程名。
+    ///
+    /// 仅剥离最前面的远程名前缀，保证 `feature/x` 这类含斜杠的
+    /// 分支能与 `origin/feature/x` 正确配对。
+    ///
+    /// - Parameters:
+    ///   - remoteNames: 候选远程分支全名。
+    ///   - localBranch: 需要配对的本地分支名。
+    /// - Returns: 匹配到的远程名；没有匹配时返回 `nil`。
+    private func pairedRemoteName(
+        in remoteNames: [String],
+        for localBranch: String
+    ) -> String? {
+        for remoteBranch in remoteNames
+        where remoteBranch.hasSuffix("/\(localBranch)") {
+            let remoteName = String(
+                remoteBranch.dropLast(localBranch.count + 1)
+            )
+            // 前缀必须是单段远程名，避免 origin/feature/x 误配 x。
+            if !remoteName.isEmpty, !remoteName.contains("/") {
+                return remoteName
+            }
+        }
+        return nil
     }
 
     var body: some View {
@@ -1997,12 +1760,20 @@ private struct CompactCommitDecorationSummary: View {
         .fixedSize(horizontal: true, vertical: false)
         .contentShape(Rectangle())
         .onHover(perform: updateHoverState)
+        .onDisappear {
+            hoverTask?.cancel()
+            hoverTask = nil
+        }
         .popover(
             isPresented: $showsDetails,
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .top
         ) {
             decorationDetails(palette: palette)
+                .onHover { hovering in
+                    isHoveringDetails = hovering
+                    scheduleDetailsVisibilityUpdate()
+                }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
@@ -2035,12 +1806,48 @@ private struct CompactCommitDecorationSummary: View {
         .frame(width: 220, alignment: .leading)
     }
 
-    /// 根据鼠标进入或离开状态立即切换引用详情。
+    /// 记录鼠标在引用摘要上的悬浮状态并延迟更新弹窗。
     ///
     /// - Parameter hovering: 鼠标当前是否停留在引用摘要区域。
     /// - Returns: 无返回值。
     private func updateHoverState(_ hovering: Bool) {
-        showsDetails = hovering
+        isHoveringSummary = hovering
+        scheduleDetailsVisibilityUpdate()
+    }
+
+    /// 在短暂延迟后按最新悬浮状态展示或收起引用详情。
+    ///
+    /// 延迟展示避免鼠标扫过时弹窗闪烁；延迟收起允许鼠标
+    /// 从摘要移入弹窗本体而不会立即关闭。
+    ///
+    /// - Returns: 无返回值。
+    private func scheduleDetailsVisibilityUpdate() {
+        hoverTask?.cancel()
+        if isHoveringSummary {
+            guard !showsDetails else {
+                return
+            }
+            hoverTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled, isHoveringSummary else {
+                    return
+                }
+                showsDetails = true
+            }
+        } else {
+            guard showsDetails else {
+                return
+            }
+            hoverTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled,
+                      !isHoveringSummary,
+                      !isHoveringDetails else {
+                    return
+                }
+                showsDetails = false
+            }
+        }
     }
 }
 
@@ -2572,6 +2379,9 @@ private struct CompactDiffViewer: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
 
+    /// 预先拆分并缓存的 Diff 行，仅在 Diff 内容变化时重建。
+    @State private var lines: [CompactDiffViewerLine] = []
+
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
         Group {
@@ -2583,21 +2393,37 @@ private struct CompactDiffViewer: View {
             } else {
                 ScrollView([.horizontal, .vertical]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(
-                            Array(diff.components(separatedBy: .newlines).enumerated()),
-                            id: \.offset
-                        ) { index, line in
-                            CompactDiffLine(number: index + 1, line: line)
+                        ForEach(lines) { line in
+                            CompactDiffLine(number: line.id + 1, line: line.text)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .id(diff)
                 .defaultScrollAnchor(.topLeading)
             }
         }
         .background(model.hasCustomBackground ? Color.clear : palette.background)
+        .onAppear(perform: rebuildLines)
+        .onChange(of: diff) { _, _ in
+            rebuildLines()
+        }
     }
+
+    /// 在 Diff 内容变化时重新拆分行缓存。
+    ///
+    /// - Returns: 无返回值。
+    private func rebuildLines() {
+        lines = diff
+            .components(separatedBy: .newlines)
+            .enumerated()
+            .map { CompactDiffViewerLine(id: $0.offset, text: $0.element) }
+    }
+}
+
+/// Diff 浏览器中带稳定标识的单行内容。
+private struct CompactDiffViewerLine: Identifiable {
+    let id: Int
+    let text: String
 }
 
 /// 带行号的 Diff 行。
@@ -2657,192 +2483,5 @@ private struct CompactDiffLine: View {
             return palette.accent.opacity(0.08)
         }
         return Color.clear
-    }
-}
-
-/// 固定在变更页面底部的精简提交栏。
-private struct CompactCommitBar: View {
-    let stagedCount: Int
-
-    @EnvironmentObject private var model: AppViewModel
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = ThemePalette(scheme: colorScheme)
-        HStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "message")
-                    .foregroundStyle(palette.tertiaryText)
-                TextField("提交信息", text: $model.commitMessage)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14))
-                    .foregroundStyle(palette.primaryText)
-                    .onSubmit {
-                        model.commitStagedChanges()
-                    }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 36)
-            .background(palette.background)
-            .clipShape(RoundedRectangle(cornerRadius: 7))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(palette.accent.opacity(0.55), lineWidth: 1)
-            )
-
-            Button {
-                model.commitStagedChanges()
-            } label: {
-                Label("提交", systemImage: "checkmark.circle")
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(
-                stagedCount == 0
-                    || model.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || model.isRunningCommand
-            )
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 64)
-        .background(palette.panel)
-        .overlay(alignment: .top) {
-            ThemeDivider()
-        }
-    }
-}
-
-#if false
-/// 已从产品中移除的旧命令中心列表行。
-private struct CompactCommandRow: View {
-    let preset: CompactGitCommandPreset
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onRun: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = ThemePalette(scheme: colorScheme)
-        HStack(spacing: 14) {
-            Image(systemName: preset.icon)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(riskColor(palette: palette))
-                .frame(width: 38, height: 38)
-                .background(riskColor(palette: palette).opacity(0.13))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            Button(action: onSelect) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(preset.title)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(palette.primaryText)
-                    Text(preset.command)
-                        .font(.system(size: 14, design: .monospaced))
-                        .foregroundStyle(palette.tertiaryText)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if let risk = preset.risk {
-                StatusBadge(text: risk, color: riskColor(palette: palette))
-            }
-
-            Button(action: onRun) {
-                Image(systemName: "play.fill")
-            }
-            .buttonStyle(IconButtonStyle())
-            .help("运行 \(preset.command)")
-        }
-        .padding(.horizontal, 24)
-        .frame(height: 70)
-        .background(isSelected ? palette.selection : Color.clear)
-        .overlay(alignment: .bottom) {
-            ThemeDivider()
-        }
-    }
-
-    /// 根据命令风险返回语义色。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 命令图标和风险徽标颜色。
-    private func riskColor(palette: ThemePalette) -> Color {
-        guard let risk = preset.risk else {
-            return palette.accent
-        }
-        return risk == "危险" || risk.contains("删除") ? palette.danger : palette.warning
-    }
-}
-
-/// 命令输出弹窗。
-private struct CompactCommandOutputSheet: View {
-    @EnvironmentObject private var model: AppViewModel
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = ThemePalette(scheme: colorScheme)
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("命令输出")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(palette.primaryText)
-                    Text(model.commandInput.isEmpty ? "系统 Git" : model.commandInput)
-                        .font(.system(size: 14, design: .monospaced))
-                        .foregroundStyle(palette.secondaryText)
-                        .lineLimit(1)
-                }
-                Spacer()
-                if model.isRunningCommand {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Button("关闭") {
-                    dismiss()
-                }
-                .buttonStyle(QuietButtonStyle())
-            }
-            .padding(.horizontal, 20)
-            .frame(height: 68)
-            .background(palette.panel)
-
-            ThemeDivider()
-
-            ScrollView([.horizontal, .vertical]) {
-                Text(model.commandOutput)
-                    .font(.system(size: 14, design: .monospaced))
-                    .foregroundStyle(palette.primaryText)
-                    .textSelection(.enabled)
-                    .padding(20)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-            }
-            .background(palette.background)
-        }
-        .frame(minWidth: 760, minHeight: 480)
-        .background(palette.background)
-    }
-}
-#endif
-
-/// 变更页面的状态筛选。
-private enum CompactChangeScope: String, CaseIterable, Identifiable {
-    case all
-    case staged
-    case unstaged
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .all:
-            return "全部变更"
-        case .staged:
-            return "已暂存"
-        case .unstaged:
-            return "未暂存"
-        }
     }
 }

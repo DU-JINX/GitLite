@@ -6,7 +6,11 @@ import UniformTypeIdentifiers
 @MainActor
 final class AppViewModel: ObservableObject {
     @Published private(set) var repositories: [RepositorySummary] = []
-    @Published private(set) var details: RepositoryDetails?
+    @Published private(set) var details: RepositoryDetails? {
+        didSet {
+            recomputeFilteredCommits()
+        }
+    }
     @Published private(set) var selectedRepositoryID: String?
     @Published private(set) var selectedChangeID: String?
     @Published private(set) var selectedChangeDiffScope: ChangeDiffScope = .unstaged
@@ -25,14 +29,58 @@ final class AppViewModel: ObservableObject {
     @Published var activeTab: WorkspaceTab = .log
     @Published var repositorySearch = ""
     @Published var branchSearch = ""
-    @Published var commitSearch = ""
+    @Published var commitSearch = "" {
+        didSet {
+            guard commitSearch != oldValue else {
+                return
+            }
+            recomputeFilteredCommits()
+        }
+    }
     @Published var logReferenceFilter: String?
-    @Published var logAuthorFilter: String?
-    @Published var logDateFilter: GitLogDateFilter = .all
+    @Published var logAuthorFilter: String? {
+        didSet {
+            guard logAuthorFilter != oldValue else {
+                return
+            }
+            recomputeFilteredCommits()
+        }
+    }
+    @Published var logDateFilter: GitLogDateFilter = .all {
+        didSet {
+            guard logDateFilter != oldValue else {
+                return
+            }
+            recomputeFilteredCommits()
+        }
+    }
     @Published var logPathFilter = ""
-    @Published var logRegexEnabled = false
-    @Published var logCaseSensitive = false
-    @Published var logSortOrder: GitLogSortOrder = .newestFirst
+    @Published var logRegexEnabled = false {
+        didSet {
+            guard logRegexEnabled != oldValue else {
+                return
+            }
+            recomputeFilteredCommits()
+        }
+    }
+    @Published var logCaseSensitive = false {
+        didSet {
+            guard logCaseSensitive != oldValue else {
+                return
+            }
+            recomputeFilteredCommits()
+        }
+    }
+    @Published var logSortOrder: GitLogSortOrder = .newestFirst {
+        didSet {
+            guard logSortOrder != oldValue else {
+                return
+            }
+            recomputeFilteredCommits()
+        }
+    }
+    /// 当前筛选条件下的日志列表；仅在输入变化时重算，避免视图每次访问都重新过滤。
+    @Published private(set) var filteredCommits: [GitCommit] = []
     @Published var changeSearch = ""
     @Published var commitMessage = ""
     @Published var terminalInput = ""
@@ -92,10 +140,23 @@ final class AppViewModel: ObservableObject {
     private var ignoreRepositoryEventsUntil = Date.distantPast
     private var refreshGeneration = 0
     private var logLoadGeneration = 0
+    private var detailsLoadGeneration = 0
+    private var workspaceLoadGeneration = 0
+    /// 应用是否已进入退出清理阶段；置位后不再启动扫描或文件监听。
+    private var isTerminated = false
     private var errorNoticeDismissalTask: Task<Void, Never>?
     private var successNoticeDismissalTask: Task<Void, Never>?
     private static let terminalEntryLimit = 200
     private static let terminalOutputCharacterLimit = 300_000
+    /// 超过上限该余量后才触发一次截断，避免每个输出块都搬移整串文本。
+    private static let terminalOutputTrimMargin = 20_000
+    /// 单次截断后的目标长度，低于上限以便下次继续累积。
+    private static let terminalOutputTrimTarget = 240_000
+    private static let terminalTruncationMarker = "… 前部输出过长，已省略 …\n"
+    /// 匹配 CSI 形式的 ANSI 转义序列（如 `\u{1B}[32m`、`\u{1B}[2K`）。
+    private static let ansiEscapeExpression = try? NSRegularExpression(
+        pattern: "\u{1B}\\[[0-9;:?]*[ -/]*[@-~]"
+    )
 
     /// 创建应用状态并加载持久化外观设置。
     ///
@@ -115,13 +176,33 @@ final class AppViewModel: ObservableObject {
         let storedTheme = defaults.string(forKey: Keys.themeMode) ?? ThemeMode.dark.rawValue
         self.themeMode = ThemeMode(rawValue: storedTheme) ?? .dark
         let storedBackgroundPath = defaults.string(forKey: Keys.backgroundPath) ?? ""
-        let storedBackgroundImage = NSImage(contentsOfFile: storedBackgroundPath)
         self.backgroundPath = storedBackgroundPath
-        self.backgroundImage = storedBackgroundImage
+        self.backgroundImage = nil
         let storedOpacity = defaults.object(forKey: Keys.backgroundOpacity) as? Double
         self.backgroundOpacity = min(max(storedOpacity ?? 0.72, 0.20), 1)
         let storedBlur = defaults.object(forKey: Keys.backgroundBlur) as? Double
         self.backgroundBlur = min(max(storedBlur ?? 2, 0), 16)
+        // 背景图片改为后台读取，避免启动时在主线程同步解码大图。
+        loadBackgroundImage(from: storedBackgroundPath)
+    }
+
+    /// 在后台读取背景图片数据，再回到主线程解码并发布。
+    ///
+    /// - Parameter path: 背景图片的绝对路径；为空时不执行任何操作。
+    /// - Returns: 无返回值；读取完成时若路径已变化则丢弃结果。
+    private func loadBackgroundImage(from path: String) {
+        guard !path.isEmpty else {
+            return
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            await MainActor.run { [weak self] in
+                guard let self, self.backgroundPath == path else {
+                    return
+                }
+                self.backgroundImage = data.flatMap { NSImage(data: $0) }
+            }
+        }
     }
 
     var workspacePath: String {
@@ -206,7 +287,10 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    var filteredCommits: [GitCommit] {
+    /// 依据当前输入重算日志筛选结果。
+    ///
+    /// - Returns: 无返回值；结果写入 `filteredCommits`，正则只在输入变化时编译一次。
+    private func recomputeFilteredCommits() {
         var commits = details?.commits ?? []
         if let logAuthorFilter {
             commits = commits.filter { $0.author == logAuthorFilter }
@@ -225,7 +309,8 @@ final class AppViewModel: ObservableObject {
                     pattern: commitSearch,
                     options: logCaseSensitive ? [] : [.caseInsensitive]
                 ) else {
-                    return []
+                    filteredCommits = []
+                    return
                 }
                 commits = commits.filter {
                     let content = commitSearchContent(for: $0)
@@ -245,7 +330,7 @@ final class AppViewModel: ObservableObject {
         if logSortOrder == .oldestFirst {
             commits.reverse()
         }
-        return commits
+        filteredCommits = commits
     }
 
     var filteredChanges: [WorkingTreeChange] {
@@ -309,18 +394,22 @@ final class AppViewModel: ObservableObject {
             guard response == .OK, let url = panel.url else {
                 return
             }
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    return
+            // 在后台读取图片数据，主线程只负责发布结果，避免同步解码卡顿。
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let data = try? Data(contentsOf: url)
+                await MainActor.run { [weak self] in
+                    guard let self else {
+                        return
+                    }
+                    guard let data, let image = NSImage(data: data) else {
+                        self.errorMessage = "无法读取所选图片。"
+                        return
+                    }
+                    self.backgroundImage = image
+                    self.backgroundPath = url.path
+                    self.backgroundOpacity = max(self.backgroundOpacity, 0.72)
+                    self.successMessage = "背景图片已更新。"
                 }
-                guard let image = NSImage(contentsOf: url) else {
-                    errorMessage = "无法读取所选图片。"
-                    return
-                }
-                backgroundImage = image
-                backgroundPath = url.path
-                backgroundOpacity = max(backgroundOpacity, 0.72)
-                successMessage = "背景图片已更新。"
             }
         }
     }
@@ -339,8 +428,21 @@ final class AppViewModel: ObservableObject {
     /// - Parameter path: 工作区绝对路径。
     /// - Returns: 无返回值；状态通过发布属性更新。
     func loadWorkspace(path: String) async {
-        // 1. 切换到扫描状态并清理旧提示。
+        // 1. 应用退出后不再启动扫描；后一次加载取代仍在进行的前一次。
+        guard !isTerminated else {
+            return
+        }
+        workspaceLoadGeneration &+= 1
+        let generation = workspaceLoadGeneration
+
+        // 2. 切换到扫描状态并清理旧提示。
         isScanning = true
+        defer {
+            // 只有仍是最新一次加载时才结束扫描状态，避免被新加载抢先复位。
+            if generation == workspaceLoadGeneration {
+                isScanning = false
+            }
+        }
         repositoryWatcher?.stop()
         repositoryWatcher = nil
         errorMessage = nil
@@ -348,25 +450,33 @@ final class AppViewModel: ObservableObject {
         let previousSelection = defaults.string(forKey: Keys.selectedRepositoryPath)
 
         do {
-            // 2. 扫描真实仓库并保存工作区路径。
+            // 3. 扫描真实仓库并保存工作区路径。
             let scanResult = try await workspaceScanner.scan(
                 workspaceURL: URL(fileURLWithPath: path)
             )
+            // 扫描期间可能已开始新加载或进入退出流程，过期结果直接丢弃。
+            guard generation == workspaceLoadGeneration, !isTerminated else {
+                return
+            }
             let foundRepositories = scanResult.repositories
             repositories = foundRepositories
             defaults.set(path, forKey: Keys.workspacePath)
+            pruneRepositoryMetadata(existingIDs: Set(foundRepositories.map(\.id)))
 
-            // 3. 优先恢复上次仓库，否则选择第一个仓库。
+            // 4. 优先恢复上次仓库，否则选择第一个仓库。
             let nextSelection = foundRepositories.first(where: { $0.id == previousSelection })
                 ?? foundRepositories.first(where: { favoriteRepositoryIDs.contains($0.id) })
                 ?? foundRepositories.first
             selectedRepositoryID = nextSelection?.id
             defaults.set(nextSelection?.id, forKey: Keys.selectedRepositoryPath)
 
-            // 4. 加载所选仓库详情或呈现真实空状态。
+            // 5. 加载所选仓库详情或呈现真实空状态。
             if let nextSelection {
                 startWatching(repository: nextSelection)
                 await loadDetails(for: nextSelection)
+                guard generation == workspaceLoadGeneration, !isTerminated else {
+                    return
+                }
             } else {
                 details = nil
                 selectedChangeID = nil
@@ -383,11 +493,46 @@ final class AppViewModel: ObservableObject {
                     : "扫描完成，但有目录读取失败：\n\(preview)"
             }
         } catch {
+            guard generation == workspaceLoadGeneration, !isTerminated else {
+                return
+            }
             repositories = []
             details = nil
             errorMessage = error.localizedDescription
         }
-        isScanning = false
+    }
+
+    /// 清理已不存在仓库的收藏与关键字，避免持久化数据无限增长。
+    ///
+    /// - Parameter existingIDs: 本次扫描得到的全部仓库标识。
+    /// - Returns: 无返回值；有变化时同步写回用户默认值。
+    private func pruneRepositoryMetadata(existingIDs: Set<String>) {
+        let staleFavorites = favoriteRepositoryIDs.subtracting(existingIDs)
+        if !staleFavorites.isEmpty {
+            favoriteRepositoryIDs.subtract(staleFavorites)
+            defaults.set(
+                Array(favoriteRepositoryIDs).sorted(),
+                forKey: Keys.favoriteRepositoryIDs
+            )
+        }
+        let staleKeywordIDs = repositoryKeywords.keys.filter { !existingIDs.contains($0) }
+        if !staleKeywordIDs.isEmpty {
+            for repositoryID in staleKeywordIDs {
+                repositoryKeywords.removeValue(forKey: repositoryID)
+            }
+            defaults.set(repositoryKeywords, forKey: Keys.repositoryKeywords)
+        }
+        // 分支收藏键格式为 “仓库标识|分支标识”，同样清理已消失仓库的条目。
+        let staleBranchKeys = favoriteBranchIDs.filter { key in
+            !existingIDs.contains { key.hasPrefix($0 + "|") }
+        }
+        if !staleBranchKeys.isEmpty {
+            favoriteBranchIDs.subtract(staleBranchKeys)
+            defaults.set(
+                Array(favoriteBranchIDs).sorted(),
+                forKey: Keys.favoriteBranchIDs
+            )
+        }
     }
 
     /// 刷新当前工作区。
@@ -555,8 +700,18 @@ final class AppViewModel: ObservableObject {
         guard !trimmed.isEmpty, let repository = selectedRepository else {
             return
         }
+        // 参与日志加载代数，避免与其他日志读取互相覆盖结果。
+        logLoadGeneration &+= 1
+        let generation = logLoadGeneration
         isLoadingLog = true
         Task {
+            // 无论从哪条路径退出，只要仍是最新一次加载就复位标记，
+            // 避免自动刷新被永久禁用。
+            defer {
+                if generation == logLoadGeneration {
+                    isLoadingLog = false
+                }
+            }
             do {
                 let commits = try await gitService.readCommits(
                     at: URL(fileURLWithPath: repository.path),
@@ -564,21 +719,28 @@ final class AppViewModel: ObservableObject {
                     path: nil,
                     maxCount: 1
                 )
-                guard selectedRepositoryID == repository.id else {
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id else {
                     return
                 }
                 guard let commit = commits.first else {
                     errorMessage = "未找到 \(trimmed)。"
-                    isLoadingLog = false
                     return
                 }
-                replaceCommits(commits)
+                await replaceCommits(commits, generation: generation)
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id else {
+                    return
+                }
                 selectedCommitID = commit.id
                 successMessage = "已定位到 \(commit.shortHash)。"
             } catch {
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id else {
+                    return
+                }
                 errorMessage = error.localizedDescription
             }
-            isLoadingLog = false
         }
     }
 
@@ -591,8 +753,17 @@ final class AppViewModel: ObservableObject {
             return
         }
         activeTab = .log
+        // 参与日志加载代数，避免与其他日志读取互相覆盖结果。
+        logLoadGeneration &+= 1
+        let generation = logLoadGeneration
         isLoadingLog = true
         Task {
+            // 所有退出路径统一复位加载标记，且不干扰更新的日志加载。
+            defer {
+                if generation == logLoadGeneration {
+                    isLoadingLog = false
+                }
+            }
             do {
                 // 1. 读取真实分支 Head，并优先在当前日志数据中选中它。
                 let headCommits = try await gitService.readCommits(
@@ -601,14 +772,13 @@ final class AppViewModel: ObservableObject {
                     path: nil,
                     maxCount: 1
                 )
-                guard selectedRepositoryID == repository.id,
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id,
                       let headCommit = headCommits.first else {
-                    isLoadingLog = false
                     return
                 }
                 if details?.commits.contains(where: { $0.id == headCommit.id }) == true {
                     selectedCommitID = headCommit.id
-                    isLoadingLog = false
                     return
                 }
 
@@ -619,17 +789,24 @@ final class AppViewModel: ObservableObject {
                     path: nil,
                     maxCount: 500
                 )
-                guard selectedRepositoryID == repository.id else {
-                    isLoadingLog = false
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id else {
                     return
                 }
                 logReferenceFilter = branch.name
-                replaceCommits(branchCommits)
+                await replaceCommits(branchCommits, generation: generation)
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id else {
+                    return
+                }
                 selectedCommitID = headCommit.id
             } catch {
+                guard generation == logLoadGeneration,
+                      selectedRepositoryID == repository.id else {
+                    return
+                }
                 errorMessage = error.localizedDescription
             }
-            isLoadingLog = false
         }
     }
 
@@ -726,13 +903,18 @@ final class AppViewModel: ObservableObject {
     func checkoutAndRebase(branch: GitBranch) {
         guard !branch.isRemote,
               !branch.isCurrent,
-              let currentBranch = selectedRepository?.currentBranch else {
+              let repository = selectedRepository else {
+            return
+        }
+        // Detached HEAD 时 currentBranch 不是有效分支名，无法作为变基目标。
+        guard !repository.isDetached else {
+            errorMessage = "当前处于 Detached HEAD，无法确定变基目标，请先切换到本地分支。"
             return
         }
         runSequenceAndRefresh(
             argumentsSequence: [
                 ["switch", branch.name],
-                ["rebase", currentBranch]
+                ["rebase", repository.currentBranch]
             ]
         )
     }
@@ -1098,14 +1280,15 @@ final class AppViewModel: ObservableObject {
         _ change: WorkingTreeChange,
         scope: ChangeDiffScope? = nil
     ) {
+        // 没有选中仓库时不改写选择状态，避免“正在读取”占位符永久停留。
+        guard let repository = selectedRepository else {
+            return
+        }
         let nextScope = scope
             ?? (change.hasStagedChanges && !change.hasUnstagedChanges ? .staged : .unstaged)
         selectedChangeID = change.id
         selectedChangeDiffScope = nextScope
         selectedDiff = "正在读取 Diff…"
-        guard let repository = selectedRepository else {
-            return
-        }
         let repositoryID = repository.id
         let changeID = change.id
         diffTask?.cancel()
@@ -1189,9 +1372,16 @@ final class AppViewModel: ObservableObject {
     /// - Parameter change: 已由界面确认的文件变更。
     /// - Returns: 无返回值。
     func discard(_ change: WorkingTreeChange) {
-        let arguments = change.isUntracked
-            ? ["clean", "-f", "--", change.path]
-            : ["restore", "--worktree", "--", change.path]
+        let arguments: [String]
+        if change.isIgnored {
+            // 忽略文件不在索引中，restore 会失败；必须用 clean -x 才能删除。
+            arguments = ["clean", "-f", "-d", "-x", "--", change.path]
+        } else if change.isUntracked {
+            // -d 允许清理未跟踪的目录。
+            arguments = ["clean", "-f", "-d", "--", change.path]
+        } else {
+            arguments = ["restore", "--worktree", "--", change.path]
+        }
         runAndRefresh(arguments: arguments)
     }
 
@@ -1259,8 +1449,12 @@ final class AppViewModel: ObservableObject {
             errorMessage = "Detached HEAD 可以提交，但不能直接“提交并推送”；请先创建本地分支。"
             return
         }
-        guard let pushArguments = currentPushArguments(for: repository) else {
+        guard var pushArguments = currentPushArguments(for: repository) else {
             return
+        }
+        if amend {
+            // 修正提交会改写已推送的历史，使用带保护的安全强推。
+            pushArguments.insert("--force-with-lease", at: 1)
         }
         runSequenceAndRefresh(
             argumentsSequence: [commitArguments, pushArguments],
@@ -1318,23 +1512,28 @@ final class AppViewModel: ObservableObject {
     ///
     /// - Returns: 无返回值；所有任务均通过取消机制结束，不修改仓库内容。
     func prepareForTermination() {
-        // 1. 先停止会继续产生刷新请求的文件监听。
+        // 1. 标记进入退出阶段，阻止扫描完成后重新启动文件监听。
+        isTerminated = true
+
+        // 2. 先停止会继续产生刷新请求的文件监听。
         repositoryWatcher?.stop()
         repositoryWatcher = nil
 
-        // 2. 取消仍可能访问仓库或网络的任务。
+        // 3. 取消仍可能访问仓库或网络的任务。
         commandTask?.cancel()
         detailsTask?.cancel()
         diffTask?.cancel()
         externalRefreshTask?.cancel()
 
-        // 3. 取消只负责界面提示的延迟任务。
+        // 4. 取消只负责界面提示的延迟任务。
         errorNoticeDismissalTask?.cancel()
         successNoticeDismissalTask?.cancel()
 
-        // 4. 使已发出的异步刷新结果失效。
+        // 5. 使已发出的异步刷新与扫描结果失效。
         refreshGeneration += 1
         logLoadGeneration += 1
+        detailsLoadGeneration += 1
+        workspaceLoadGeneration += 1
     }
 
     /// 清除当前提示。
@@ -1468,7 +1667,10 @@ final class AppViewModel: ObservableObject {
                   logPathFilter == path else {
                 return
             }
-            replaceCommits(commits)
+            await replaceCommits(commits, generation: generation)
+            guard generation == logLoadGeneration else {
+                return
+            }
             if let selectedCommitID,
                commits.contains(where: { $0.id == selectedCommitID }) {
                 self.selectedCommitID = selectedCommitID
@@ -1485,12 +1687,36 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    /// 在保留分支、标签和工作区变更的前提下替换日志记录。
+    /// 在保留分支、标签和工作区变更的前提下替换日志记录，并重算 HEAD 可达集合。
     ///
-    /// - Parameter commits: 新的日志提交列表。
+    /// - Parameters:
+    ///   - commits: 新的日志提交列表。
+    ///   - generation: 调用方持有的日志加载代数，用于丢弃过期结果。
     /// - Returns: 无返回值。
-    private func replaceCommits(_ commits: [GitCommit]) {
-        guard let details else {
+    private func replaceCommits(
+        _ commits: [GitCommit],
+        generation: Int
+    ) async {
+        guard details != nil, let repository = selectedRepository else {
+            return
+        }
+        // 1. 重算 HEAD 可达集合，避免新日志沿用旧集合导致包含关系底色错误。
+        //    与详情加载保持一致，限制遍历数量以免超大仓库拖慢刷新。
+        var reachableCommitIDs: Set<String> = []
+        if let result = try? await gitService.run(
+            arguments: ["rev-list", "--max-count=4000", "HEAD"],
+            at: URL(fileURLWithPath: repository.path)
+        ), result.exitCode == 0 {
+            reachableCommitIDs = Set(
+                result.standardOutput
+                    .split(whereSeparator: \.isNewline)
+                    .map(String.init)
+            )
+        }
+        // 2. 等待期间可能已有更新的日志加载或仓库切换，过期结果直接丢弃。
+        guard generation == logLoadGeneration,
+              selectedRepositoryID == repository.id,
+              let details else {
             return
         }
         self.details = RepositoryDetails(
@@ -1499,7 +1725,7 @@ final class AppViewModel: ObservableObject {
             myBranchIDs: details.myBranchIDs,
             tags: details.tags,
             commits: commits,
-            headReachableCommitIDs: details.headReachableCommitIDs,
+            headReachableCommitIDs: reachableCommitIDs,
             changes: details.changes,
             authorName: details.authorName,
             authorEmail: details.authorEmail
@@ -1617,17 +1843,28 @@ final class AppViewModel: ObservableObject {
     /// - Parameter repository: 目标仓库概要。
     /// - Returns: 无返回值。
     private func loadDetails(for repository: RepositorySummary) async {
+        // 后一次加载取代前一次，旧任务的结果与错误都不再落地。
+        detailsLoadGeneration &+= 1
+        let generation = detailsLoadGeneration
         isLoadingDetails = true
         details = nil
         selectedChangeID = nil
         selectedCommitID = nil
         selectedDiff = ""
+        // 只要仍是最新一次加载，任何退出路径都复位加载标记。
+        defer {
+            if generation == detailsLoadGeneration {
+                isLoadingDetails = false
+            }
+        }
         do {
             let loadedDetails = try await gitService.readDetails(
                 at: URL(fileURLWithPath: repository.path),
                 includeIgnored: showIgnoredChanges
             )
-            guard selectedRepositoryID == repository.id else {
+            guard !Task.isCancelled,
+                  generation == detailsLoadGeneration,
+                  selectedRepositoryID == repository.id else {
                 return
             }
             details = loadedDetails
@@ -1636,9 +1873,14 @@ final class AppViewModel: ObservableObject {
                 selectChange(firstChange)
             }
         } catch {
+            // 已取消或已被更新加载取代时，不再向界面写入过期错误。
+            guard !Task.isCancelled,
+                  generation == detailsLoadGeneration,
+                  selectedRepositoryID == repository.id else {
+                return
+            }
             errorMessage = error.localizedDescription
         }
-        isLoadingDetails = false
     }
 
     /// 刷新仓库概要与详情。
@@ -1649,6 +1891,13 @@ final class AppViewModel: ObservableObject {
         refreshGeneration &+= 1
         let generation = refreshGeneration
         ignoreRepositoryEventsUntil = Date().addingTimeInterval(2)
+        // 刷新自身会写入 .git（如 index），这些文件事件在刷新结束后才陆续到达；
+        // 结束时再延长抑制窗口，避免耗时刷新形成自触发的循环。
+        defer {
+            if generation == refreshGeneration {
+                extendRepositoryEventSuppression(by: 1)
+            }
+        }
         do {
             async let refreshedSummary = gitService.readSummary(
                 at: URL(fileURLWithPath: repository.path)
@@ -1658,7 +1907,8 @@ final class AppViewModel: ObservableObject {
                 includeIgnored: showIgnoredChanges
             )
             let (summary, loadedDetails) = try await (refreshedSummary, refreshedDetails)
-            guard generation == refreshGeneration else {
+            // 已被取消的刷新不再落地任何状态，也不再调度后续任务。
+            guard !Task.isCancelled, generation == refreshGeneration else {
                 return
             }
             if let index = repositories.firstIndex(where: { $0.id == repository.id }) {
@@ -1673,6 +1923,9 @@ final class AppViewModel: ObservableObject {
             }
             if logReferenceFilter != nil || !logPathFilter.isEmpty {
                 await loadScopedLog(for: repository)
+                guard !Task.isCancelled, generation == refreshGeneration else {
+                    return
+                }
             } else if selectedCommitID != nil && selectedCommit == nil {
                 selectedCommitID = nil
             }
@@ -1684,17 +1937,75 @@ final class AppViewModel: ObservableObject {
                 } else {
                     preservedScope = .unstaged
                 }
-                selectChange(currentChange, scope: preservedScope)
+                if preservedScope == selectedChangeDiffScope {
+                    // 选中文件与范围都未变化时静默重读 Diff，
+                    // 避免每次文件事件都闪现“正在读取”占位符。
+                    reloadSelectedDiffSilently(
+                        for: currentChange,
+                        scope: preservedScope,
+                        repository: repository
+                    )
+                } else {
+                    selectChange(currentChange, scope: preservedScope)
+                }
             } else if let firstChange = loadedDetails.changes.first {
                 selectChange(firstChange)
             } else {
                 self.selectedChangeID = nil
                 selectedDiff = ""
             }
-        } catch where generation == refreshGeneration {
+        } catch where generation == refreshGeneration && !Task.isCancelled {
             errorMessage = error.localizedDescription
         } catch {
             return
+        }
+    }
+
+    /// 把文件事件抑制窗口至少延长到指定秒数之后。
+    ///
+    /// - Parameter seconds: 从当前时刻起需要抑制的时长。
+    /// - Returns: 无返回值；已有更晚的窗口时保持不变。
+    private func extendRepositoryEventSuppression(by seconds: TimeInterval) {
+        let until = Date().addingTimeInterval(seconds)
+        if until > ignoreRepositoryEventsUntil {
+            ignoreRepositoryEventsUntil = until
+        }
+    }
+
+    /// 在不重置占位内容的情况下重新读取当前选中文件的 Diff。
+    ///
+    /// - Parameters:
+    ///   - change: 仍处于选中状态的文件变更。
+    ///   - scope: 需要读取的 Diff 范围。
+    ///   - repository: 变更所属仓库。
+    /// - Returns: 无返回值；仅在内容变化时发布，读取失败时保留现有内容。
+    private func reloadSelectedDiffSilently(
+        for change: WorkingTreeChange,
+        scope: ChangeDiffScope,
+        repository: RepositorySummary
+    ) {
+        let repositoryID = repository.id
+        let changeID = change.id
+        diffTask?.cancel()
+        diffTask = Task {
+            do {
+                let diff = try await gitService.readDiff(
+                    for: change,
+                    scope: scope,
+                    at: URL(fileURLWithPath: repository.path)
+                )
+                guard !Task.isCancelled,
+                      selectedRepositoryID == repositoryID,
+                      selectedChangeID == changeID,
+                      selectedChangeDiffScope == scope else {
+                    return
+                }
+                if diff != selectedDiff {
+                    selectedDiff = diff
+                }
+            } catch {
+                // 静默刷新失败时保留当前 Diff，不打断用户。
+            }
         }
     }
 
@@ -1703,6 +2014,10 @@ final class AppViewModel: ObservableObject {
     /// - Parameter repository: 需要自动刷新的仓库概要。
     /// - Returns: 无返回值；旧仓库监听会先被释放。
     private func startWatching(repository: RepositorySummary) {
+        // 退出清理后不再重建监听，防止迟到的扫描结果复活文件监听。
+        guard !isTerminated else {
+            return
+        }
         repositoryWatcher?.stop()
         let repositoryID = repository.id
         let watcher = RepositoryFileWatcher(
@@ -1765,12 +2080,15 @@ final class AppViewModel: ObservableObject {
                     repository: repository
                 )
                 completion?()
-                successMessage = "\(result.command) 执行完成。"
+                // 用户可能已切换仓库，提示只在命令所属仓库仍被选中时展示。
+                if selectedRepositoryID == repository.id {
+                    successMessage = "\(result.command) 执行完成。"
+                }
             } catch {
                 operationError = error.localizedDescription
             }
             await refresh(repository: repository)
-            if let operationError {
+            if let operationError, selectedRepositoryID == repository.id {
                 errorMessage = operationError
             }
             isRunningCommand = false
@@ -1818,15 +2136,17 @@ final class AppViewModel: ObservableObject {
                     lastCommand = result.command
                     stepCompletion?(index, result)
                 }
-                // 3. 应用成功后的界面状态。
+                // 3. 应用成功后的界面状态；用户已切换仓库时不再展示提示。
                 completion?()
-                successMessage = "\(lastCommand) 执行完成。"
+                if selectedRepositoryID == repository.id {
+                    successMessage = "\(lastCommand) 执行完成。"
+                }
             } catch {
                 operationError = error.localizedDescription
             }
             // 4. 无论全部成功还是部分失败，都重新读取真实仓库状态。
             await refresh(repository: repository)
-            if let operationError {
+            if let operationError, selectedRepositoryID == repository.id {
                 errorMessage = operationError
             }
             isRunningCommand = false
@@ -1937,14 +2257,63 @@ final class AppViewModel: ObservableObject {
               terminalEntries[index].isRunning else {
             return
         }
-        terminalEntries[index].output.append(chunk)
-        let overflow = terminalEntries[index].output.count
-            - Self.terminalOutputCharacterLimit
-        if overflow > 0 {
-            terminalEntries[index].output.removeFirst(overflow)
-            terminalEntries[index].output =
-                "… 前部输出过长，已省略 …\n" + terminalEntries[index].output
+        // 1. 去掉 ANSI 转义序列，并把 \r\n 归一为普通换行。
+        let sanitized = Self.strippingANSIEscapeSequences(from: chunk)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+        guard !sanitized.isEmpty else {
+            return
         }
+        var output = terminalEntries[index].output
+        if sanitized.contains("\r") {
+            // 2. 回车表示进度行原地覆盖：清掉当前行已有内容，让后续文本原地更新，
+            //    避免 “Receiving objects: N%” 之类的进度输出不断堆叠。
+            for character in sanitized {
+                if character == "\r" {
+                    if let lastNewline = output.lastIndex(of: "\n") {
+                        output.removeSubrange(output.index(after: lastNewline)...)
+                    } else {
+                        output.removeAll(keepingCapacity: true)
+                    }
+                } else {
+                    output.append(character)
+                }
+            }
+        } else {
+            output.append(sanitized)
+        }
+        // 3. 超出上限一个余量后再一次性截断到目标长度，
+        //    避免每个输出块都整串搬移，也不会反复吞掉截断提示。
+        if output.count > Self.terminalOutputCharacterLimit + Self.terminalOutputTrimMargin {
+            if output.hasPrefix(Self.terminalTruncationMarker) {
+                output.removeFirst(Self.terminalTruncationMarker.count)
+            }
+            let excess = output.count - Self.terminalOutputTrimTarget
+            if excess > 0 {
+                output.removeFirst(excess)
+                // 对齐到下一行开头，避免留下半行残余。
+                if let firstNewline = output.firstIndex(of: "\n") {
+                    output.removeSubrange(...firstNewline)
+                }
+                output = Self.terminalTruncationMarker + output
+            }
+        }
+        terminalEntries[index].output = output
+    }
+
+    /// 去掉文本中的 ANSI 转义序列。
+    ///
+    /// - Parameter text: 可能包含转义序列的原始输出。
+    /// - Returns: 适合纯文本终端展示的内容。
+    private static func strippingANSIEscapeSequences(from text: String) -> String {
+        guard text.contains("\u{1B}"), let expression = ansiEscapeExpression else {
+            return text
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        return expression.stringByReplacingMatches(
+            in: text,
+            range: range,
+            withTemplate: ""
+        )
     }
 
     /// 在命令尚未生成 Git 结果时记录调用异常。

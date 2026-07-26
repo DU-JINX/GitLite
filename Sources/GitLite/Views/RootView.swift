@@ -6,9 +6,15 @@ struct RootView: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var isRepositoryListCollapsed = false
-    @AppStorage("repositoryPaneWidth") private var repositoryPaneWidth = 220.0
-    @AppStorage("branchPaneWidth") private var branchPaneWidth = 280.0
+    @AppStorage("repositoryPaneWidth") private var storedRepositoryPaneWidth = 220.0
+    @AppStorage("branchPaneWidth") private var storedBranchPaneWidth = 280.0
     @AppStorage("branchPaneCollapsed") private var isBranchPaneCollapsed = false
+    /// 拖动期间实时更新的仓库面板宽度，仅在拖动结束时写回持久化存储。
+    @State private var repositoryPaneWidth = UserDefaults.standard
+        .object(forKey: "repositoryPaneWidth") as? Double ?? 220.0
+    /// 拖动期间实时更新的分支面板宽度，仅在拖动结束时写回持久化存储。
+    @State private var branchPaneWidth = UserDefaults.standard
+        .object(forKey: "branchPaneWidth") as? Double ?? 280.0
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -30,8 +36,8 @@ struct RootView: View {
                 ThemeDivider()
                 GeometryReader { geometry in
                     if model.selectedRepository != nil {
-                        let dividerCount: CGFloat = isRepositoryListCollapsed ? 1 : 2
-                        let dividerWidth = dividerCount * 9
+                        // 收起时仓库侧只有 1 点静态分割线，展开时是 9 点可拖动分割条。
+                        let dividerWidth: CGFloat = (isRepositoryListCollapsed ? 1 : 9) + 9
                         let contentMinimumWidth: CGFloat = 320
                         let branchRailWidth: CGFloat = 36
                         let storedRepositoryWidth = CGFloat(repositoryPaneWidth)
@@ -107,7 +113,10 @@ struct RootView: View {
                                         )
                                     ),
                                     defaultLeadingWidth: 220,
-                                    collapseThreshold: 96
+                                    collapseThreshold: 96,
+                                    onDragEnded: {
+                                        storedRepositoryPaneWidth = repositoryPaneWidth
+                                    }
                                 )
                             }
 
@@ -129,9 +138,13 @@ struct RootView: View {
                                     get: { branchWidth },
                                     set: { proposedWidth in
                                         if proposedWidth < 96 {
-                                            isBranchPaneCollapsed = true
+                                            if !isBranchPaneCollapsed {
+                                                isBranchPaneCollapsed = true
+                                            }
                                         } else {
-                                            isBranchPaneCollapsed = false
+                                            if isBranchPaneCollapsed {
+                                                isBranchPaneCollapsed = false
+                                            }
                                             branchPaneWidth = Double(proposedWidth)
                                         }
                                     }
@@ -139,7 +152,10 @@ struct RootView: View {
                                 minimumLeadingWidth: branchRailWidth,
                                 maximumLeadingWidth: branchMaximumWidth,
                                 defaultLeadingWidth: 280,
-                                collapseThreshold: 96
+                                collapseThreshold: 96,
+                                onDragEnded: {
+                                    storedBranchPaneWidth = branchPaneWidth
+                                }
                             )
 
                             RepositoryContentView()
@@ -419,7 +435,9 @@ private struct NoticeOverlay: View {
         .animation(.easeInOut(duration: 0.18), value: model.errorMessage)
         .animation(.easeInOut(duration: 0.18), value: model.successMessage)
         .onChange(of: model.errorMessage) { _, _ in
+            // 新错误到来时收起详情并恢复自动隐藏计时。
             isErrorExpanded = false
+            model.setErrorNoticeInspection(false)
         }
     }
 

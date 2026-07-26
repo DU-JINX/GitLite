@@ -20,12 +20,26 @@ struct ThemePalette {
     let remote: Color
     let danger: Color
 
-    /// 根据当前颜色模式生成完整主题。
+    /// 深色主题的常量实例，避免每次 body 求值时重建颜色。
+    private static let darkPalette = ThemePalette(isDark: true)
+
+    /// 浅色主题的常量实例，避免每次 body 求值时重建颜色。
+    private static let lightPalette = ThemePalette(isDark: false)
+
+    /// 根据当前颜色模式返回缓存的完整主题。
     ///
     /// - Parameter scheme: SwiftUI 当前颜色模式。
     /// - Returns: 对应黑色或白色主题的语义颜色。
     init(scheme: ColorScheme) {
-        if scheme == .dark {
+        self = scheme == .dark ? Self.darkPalette : Self.lightPalette
+    }
+
+    /// 构建一次性的主题颜色常量。
+    ///
+    /// - Parameter isDark: 是否生成深色主题。
+    /// - Returns: 对应主题的语义颜色。
+    private init(isDark: Bool) {
+        if isDark {
             background = Color(red: 0.035, green: 0.051, blue: 0.075)
             elevatedBackground = Color(red: 0.048, green: 0.066, blue: 0.094)
             panel = Color(red: 0.043, green: 0.059, blue: 0.084).opacity(0.94)
@@ -377,11 +391,13 @@ struct ResizableVerticalDivider: View {
     let maximumLeadingWidth: CGFloat
     let defaultLeadingWidth: CGFloat
     let collapseThreshold: CGFloat
+    var onDragEnded: (() -> Void)?
 
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var dragOriginWidth: CGFloat?
     @State private var lastExpandedWidth: CGFloat?
+    @State private var isCursorPushed = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -395,10 +411,25 @@ struct ResizableVerticalDivider: View {
         .contentShape(Rectangle())
         .onHover { isHovering in
             if isHovering {
-                NSCursor.resizeLeftRight.set()
+                guard !isCursorPushed else {
+                    return
+                }
+                NSCursor.resizeLeftRight.push()
+                isCursorPushed = true
             } else {
-                NSCursor.arrow.set()
+                guard isCursorPushed else {
+                    return
+                }
+                NSCursor.pop()
+                isCursorPushed = false
             }
+        }
+        .onDisappear {
+            guard isCursorPushed else {
+                return
+            }
+            NSCursor.pop()
+            isCursorPushed = false
         }
         .gesture(
             DragGesture(minimumDistance: 1)
@@ -428,6 +459,7 @@ struct ResizableVerticalDivider: View {
                         lastExpandedWidth = leadingWidth
                     }
                     dragOriginWidth = nil
+                    onDragEnded?()
                 }
         )
         .onTapGesture(count: 2) {
@@ -443,6 +475,7 @@ struct ResizableVerticalDivider: View {
                 lastExpandedWidth = leadingWidth
                 leadingWidth = minimumLeadingWidth
             }
+            onDragEnded?()
         }
         .help("拖动调整宽度，双击收起或恢复")
         .accessibilityLabel("调整面板宽度")

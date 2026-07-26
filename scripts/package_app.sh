@@ -2,39 +2,66 @@
 
 set -euo pipefail
 
+# 0. 始终从仓库根目录执行，允许在任意工作目录调用本脚本。
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+cd "${script_dir}/.."
+
+# 全局清理：无论成功失败都回收临时目录；若安装中途失败则恢复备份。
+stage_root=""
+verify_dir=""
+install_stage_dir=""
+install_backup_dir=""
+installed_app_dir="/Applications/GitLite.app"
+cleanup() {
+  [[ -n "${stage_root}" ]] && rm -rf "${stage_root}"
+  [[ -n "${verify_dir}" ]] && rm -rf "${verify_dir}"
+  [[ -n "${install_stage_dir}" ]] && rm -rf "${install_stage_dir}"
+  if [[ -n "${install_backup_dir}" && -d "${install_backup_dir}" ]]; then
+    if [[ ! -d "${installed_app_dir}" ]]; then
+      mv "${install_backup_dir}" "${installed_app_dir}" \
+        && echo "安装未完成，已恢复原版本到 ${installed_app_dir}。" >&2
+    else
+      rm -rf "${install_backup_dir}"
+    fi
+  fi
+}
+trap cleanup EXIT
+
 # 1. 构建 release 可执行文件。
 swift build -c release
 
 # 2. 在系统临时目录创建标准 App Bundle，避免 FileProvider 干扰签名。
 stage_root="$(mktemp -d)"
-trap 'rm -rf "${stage_root}"' EXIT
 app_dir="${stage_root}/GitLite.app"
 dist_app_dir="dist/GitLite.app"
-installed_app_dir="/Applications/GitLite.app"
 contents_dir="${app_dir}/Contents"
 macos_dir="${contents_dir}/MacOS"
 resources_dir="${contents_dir}/Resources"
+bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Resources/Info.plist 2>/dev/null || echo 'cn.gitlite.desktop')"
 app_executable_path="${PWD}/${dist_app_dir}/Contents/MacOS/GitLite"
 installed_executable_path="${installed_app_dir}/Contents/MacOS/GitLite"
-if ps -axo command= | awk -v executable="${app_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+is_executable_running() {
+  ps -axo command= | awk -v executable="$1" 'index($0, executable) == 1 { found = 1 } END { exit !found }'
+}
+if is_executable_running "${app_executable_path}"; then
   echo "dist 中的 GitLite 正在运行，请先退出应用再重新打包：${app_executable_path}" >&2
   exit 1
 fi
-if ps -axo command= | awk -v executable="${installed_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+if is_executable_running "${installed_executable_path}"; then
   echo "检测到已安装的 GitLite 正在运行，正在正常退出应用。"
-  osascript -e 'tell application id "cn.gitlite.desktop" to quit'
+  osascript -e "tell application id \"${bundle_id}\" to quit"
   for _ in {1..50}; do
-    if ! ps -axo command= | awk -v executable="${installed_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+    if ! is_executable_running "${installed_executable_path}"; then
       break
     fi
     sleep 0.1
   done
-  if ps -axo command= | awk -v executable="${installed_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+  if is_executable_running "${installed_executable_path}"; then
     echo "GitLite 未能正常退出，请保存当前输入后手动退出应用。" >&2
     exit 1
   fi
 fi
-mkdir -p "${macos_dir}" "${resources_dir}"
+mkdir -p "${macos_dir}" "${resources_dir}" dist
 
 # 3. 复制可执行文件与应用元数据。
 cp ".build/release/GitLite" "${macos_dir}/GitLite"
@@ -48,8 +75,9 @@ codesign --force --deep --sign - "${app_dir}"
 # 5. 严格校验应用签名，避免扩展属性破坏分发包。
 codesign --verify --deep --strict --verbose=2 "${app_dir}"
 
-# 6. 生成不携带 Finder 扩展属性的分发压缩包。
-archive_path="dist/GitLite-macOS-arm64.zip"
+# 6. 生成不携带 Finder 扩展属性的分发压缩包；架构跟随本机构建产物。
+build_arch="$(uname -m)"
+archive_path="dist/GitLite-macOS-${build_arch}.zip"
 rm -f "${archive_path}"
 /usr/bin/ditto -c -k --norsrc --keepParent "${app_dir}" "${archive_path}"
 
@@ -59,6 +87,7 @@ verify_dir="$(mktemp -d)"
 unzip -q "${archive_path}" -d "${verify_dir}"
 codesign --verify --deep --strict --verbose=2 "${verify_dir}/GitLite.app"
 rm -rf "${verify_dir}"
+verify_dir=""
 
 # 8. 最后复制本地可运行 App；分发 ZIP 始终以已验证的临时包为准。
 if [[ -d "${dist_app_dir}" ]]; then
@@ -85,12 +114,11 @@ if [[ -d "${installed_app_dir}" ]]; then
   mv "${installed_app_dir}" "${install_backup_dir}"
 fi
 if mv "${install_stage_dir}" "${installed_app_dir}"; then
+  install_stage_dir=""
   rm -rf "${install_backup_dir}"
+  install_backup_dir=""
 else
-  if [[ -d "${install_backup_dir}" ]]; then
-    mv "${install_backup_dir}" "${installed_app_dir}"
-  fi
-  echo "无法更新 ${installed_app_dir}，已恢复原版本。" >&2
+  echo "无法更新 ${installed_app_dir}，正在恢复原版本。" >&2
   exit 1
 fi
 touch "${installed_app_dir}"

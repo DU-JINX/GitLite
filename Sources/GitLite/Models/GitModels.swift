@@ -138,7 +138,9 @@ struct RepositorySummary: Identifiable, Hashable, Sendable {
             .split(separator: "/", maxSplits: 1)
             .first
             .map(String.init),
-           !upstreamRemote.isEmpty {
+           !upstreamRemote.isEmpty,
+           remoteNames.contains(upstreamRemote) {
+            // 上游对应的远程可能已被删除，只有仍然存在时才可用于推送。
             return upstreamRemote
         }
         if remoteNames.contains("origin") {

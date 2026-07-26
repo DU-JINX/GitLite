@@ -16,7 +16,7 @@ struct GitService: Sendable {
     func readSummary(at repositoryURL: URL) async throws -> RepositorySummary {
         try await Task.detached(priority: .userInitiated) {
             // 1. 验证仓库并解析仓库根目录。
-            let rootResult = Self.execute(arguments: ["rev-parse", "--show-toplevel"], in: repositoryURL)
+            let rootResult = await Self.execute(arguments: ["rev-parse", "--show-toplevel"], in: repositoryURL)
             let rootPath = try Self.requireSuccess(rootResult)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rootPath.isEmpty else {
@@ -24,19 +24,19 @@ struct GitService: Sendable {
             }
 
             // 2. 读取当前分支；分离头指针时退回短提交哈希。
-            let branchResult = Self.execute(arguments: ["symbolic-ref", "--short", "-q", "HEAD"], in: repositoryURL)
+            let branchResult = await Self.execute(arguments: ["symbolic-ref", "--short", "-q", "HEAD"], in: repositoryURL)
             let isDetached = branchResult.exitCode != 0
             let currentBranch: String
             if isDetached {
                 currentBranch = try Self.requireSuccess(
-                    Self.execute(arguments: ["rev-parse", "--short", "HEAD"], in: repositoryURL)
+                    await Self.execute(arguments: ["rev-parse", "--short", "HEAD"], in: repositoryURL)
                 ).trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
                 currentBranch = branchResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
             // 3. 读取上游关系、远程列表与领先/落后数量。
-            let upstreamResult = Self.execute(
+            let upstreamResult = await Self.execute(
                 arguments: ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
                 in: repositoryURL
             )
@@ -44,27 +44,28 @@ struct GitService: Sendable {
                 ? upstreamResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
                 : nil
             let remoteOutput = try Self.requireSuccess(
-                Self.execute(arguments: ["remote"], in: repositoryURL)
+                await Self.execute(arguments: ["remote"], in: repositoryURL)
             )
             let remoteNames = remoteOutput
                 .split(whereSeparator: \.isNewline)
                 .map(String.init)
                 .sorted()
-            let hasCommits = Self.execute(
+            let hasCommits = await Self.execute(
                 arguments: ["rev-parse", "--verify", "--quiet", "HEAD"],
                 in: repositoryURL
             ).exitCode == 0
-            let counts = try Self.readAheadBehind(
+            let counts = try await Self.readAheadBehind(
                 localReference: "HEAD",
                 upstream: upstream,
                 repositoryURL: repositoryURL
             )
 
-            // 4. 统计真实工作区变更并返回概要。
-            let status = try Self.requireSuccess(
-                Self.execute(arguments: ["status", "--porcelain=v1"], in: repositoryURL)
-            )
-            let changedFiles = status.split(whereSeparator: \.isNewline).count
+            // 4. 统计真实工作区变更并返回概要；与详情页使用同一套
+            //    porcelain 解析规则，保证角标数字和变更列表一致。
+            let changedFiles = try await Self.readChanges(
+                repositoryURL: repositoryURL,
+                includeIgnored: false
+            ).count
             let normalizedRoot = URL(fileURLWithPath: rootPath).standardizedFileURL
             return RepositorySummary(
                 id: normalizedRoot.path,
@@ -94,37 +95,37 @@ struct GitService: Sendable {
     ) async throws -> RepositoryDetails {
         try await Task.detached(priority: .userInitiated) {
             // 1. 读取本地分支和各自上游状态。
-            let localBranches = try Self.readLocalBranches(repositoryURL: repositoryURL)
+            let localBranches = try await Self.readLocalBranches(repositoryURL: repositoryURL)
 
             // 2. 读取全部远程分支。
-            let remoteBranches = try Self.readRemoteBranches(repositoryURL: repositoryURL)
+            let remoteBranches = try await Self.readRemoteBranches(repositoryURL: repositoryURL)
 
             // 3. 读取标签和所有引用可达的最近提交。
-            let tags = try Self.readTags(repositoryURL: repositoryURL)
-            let commits = try Self.readCommits(
+            let tags = try await Self.readTags(repositoryURL: repositoryURL)
+            let commits = try await Self.readCommits(
                 repositoryURL: repositoryURL,
                 reference: nil,
                 path: nil,
                 maxCount: 500
             )
-            let headReachableCommitIDs = try Self.readHeadReachableCommitIDs(
+            let headReachableCommitIDs = try await Self.readHeadReachableCommitIDs(
                 repositoryURL: repositoryURL
             )
 
             // 4. 读取工作区、暂存区、提交身份与可选忽略文件。
-            let changes = try Self.readChanges(
+            let changes = try await Self.readChanges(
                 repositoryURL: repositoryURL,
                 includeIgnored: includeIgnored
             )
-            let authorName = Self.readOptionalConfig(
+            let authorName = await Self.readOptionalConfig(
                 key: "user.name",
                 repositoryURL: repositoryURL
             )
-            let authorEmail = Self.readOptionalConfig(
+            let authorEmail = await Self.readOptionalConfig(
                 key: "user.email",
                 repositoryURL: repositoryURL
             )
-            let myBranchIDs = Self.readMyBranchIDs(
+            let myBranchIDs = await Self.readMyBranchIDs(
                 localBranches: localBranches,
                 remoteBranches: remoteBranches,
                 authorEmail: authorEmail,
@@ -157,7 +158,7 @@ struct GitService: Sendable {
         remoteBranches: [GitBranch],
         authorEmail: String?,
         repositoryURL: URL
-    ) -> Set<String> {
+    ) async -> Set<String> {
         guard let authorEmail = authorEmail?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !authorEmail.isEmpty else {
@@ -168,7 +169,7 @@ struct GitService: Sendable {
         var localBranchNames: Set<String> = []
 
         // 1. 一次读取全部 Reflog，并用同一引用最早的记录识别创建身份。
-        let reflogResult = execute(
+        let reflogResult = await execute(
             arguments: ["reflog", "show", "--all", "--format=%gD%x09%gE"],
             in: repositoryURL
         )
@@ -214,16 +215,21 @@ struct GitService: Sendable {
     /// - Returns: 当前 HEAD 祖先链上的完整提交哈希集合；空仓库返回空集合。
     private static func readHeadReachableCommitIDs(
         repositoryURL: URL
-    ) throws -> Set<String> {
-        let headResult = execute(
+    ) async throws -> Set<String> {
+        let headResult = await execute(
             arguments: ["rev-parse", "--verify", "--quiet", "HEAD"],
             in: repositoryURL
         )
         guard headResult.exitCode == 0 else {
             return []
         }
+        // 日志最多展示 500 条提交，这里留出充足余量即可覆盖包含关系判断，
+        // 避免在超大仓库上每次刷新都遍历完整历史。
         let output = try requireSuccess(
-            execute(arguments: ["rev-list", "HEAD"], in: repositoryURL)
+            await execute(
+                arguments: ["rev-list", "--max-count=4000", "HEAD"],
+                in: repositoryURL
+            )
         )
         return Set(
             output
@@ -247,7 +253,7 @@ struct GitService: Sendable {
         maxCount: Int = 500
     ) async throws -> [GitCommit] {
         try await Task.detached(priority: .userInitiated) {
-            try Self.readCommits(
+            try await Self.readCommits(
                 repositoryURL: repositoryURL,
                 reference: reference,
                 path: path,
@@ -267,7 +273,7 @@ struct GitService: Sendable {
             guard !arguments.isEmpty else {
                 throw GitLiteError.invalidCommand("请输入 Git 子命令。")
             }
-            return Self.execute(arguments: arguments, in: repositoryURL)
+            return await Self.execute(arguments: arguments, in: repositoryURL)
         }.value
     }
 
@@ -352,12 +358,23 @@ struct GitService: Sendable {
                 return "忽略文件不进入普通 Git Diff。"
             }
             if change.isUntracked {
-                return "未跟踪文件尚未进入 Git 索引。暂存后即可查看完整 Diff。"
+                // 用 --no-index 生成未跟踪文件的完整新增 Diff；有差异时退出码为 1，属于正常情况。
+                let result = await Self.execute(
+                    arguments: [
+                        "diff", "--no-index", "--no-ext-diff", "--no-color",
+                        "--", "/dev/null", change.path
+                    ],
+                    in: repositoryURL
+                )
+                if result.exitCode == 0 || result.exitCode == 1 {
+                    return result.standardOutput
+                }
+                return try Self.requireSuccess(result)
             }
             let arguments = scope == .staged
                 ? ["diff", "--cached", "--no-ext-diff", "--no-color", "--", change.path]
                 : ["diff", "--no-ext-diff", "--no-color", "--", change.path]
-            return try Self.requireSuccess(Self.execute(arguments: arguments, in: repositoryURL))
+            return try Self.requireSuccess(await Self.execute(arguments: arguments, in: repositoryURL))
         }.value
     }
 
@@ -365,7 +382,7 @@ struct GitService: Sendable {
     ///
     /// - Parameter repositoryURL: Git 仓库目录。
     /// - Returns: 本地分支列表。
-    private static func readLocalBranches(repositoryURL: URL) throws -> [GitBranch] {
+    private static func readLocalBranches(repositoryURL: URL) async throws -> [GitBranch] {
         let format = [
             "%(refname:short)",
             "%(HEAD)",
@@ -373,7 +390,7 @@ struct GitService: Sendable {
             "%(upstream:track,nobracket)"
         ].joined(separator: "%09")
         let output = try requireSuccess(
-            execute(arguments: ["for-each-ref", "--sort=-committerdate", "--format=\(format)", "refs/heads"], in: repositoryURL)
+            await execute(arguments: ["for-each-ref", "--sort=-committerdate", "--format=\(format)", "refs/heads"], in: repositoryURL)
         )
         return output
             .split(whereSeparator: \.isNewline)
@@ -426,9 +443,9 @@ struct GitService: Sendable {
     ///
     /// - Parameter repositoryURL: Git 仓库目录。
     /// - Returns: 已排除远程 HEAD 指针的分支列表。
-    private static func readRemoteBranches(repositoryURL: URL) throws -> [GitBranch] {
+    private static func readRemoteBranches(repositoryURL: URL) async throws -> [GitBranch] {
         let output = try requireSuccess(
-            execute(
+            await execute(
                 arguments: [
                     "for-each-ref",
                     "--sort=-committerdate",
@@ -465,9 +482,9 @@ struct GitService: Sendable {
     ///
     /// - Parameter repositoryURL: Git 仓库目录。
     /// - Returns: 按名称排序的标签列表。
-    private static func readTags(repositoryURL: URL) throws -> [GitTag] {
+    private static func readTags(repositoryURL: URL) async throws -> [GitTag] {
         let output = try requireSuccess(
-            execute(
+            await execute(
                 arguments: [
                     "for-each-ref",
                     "--sort=refname",
@@ -500,12 +517,15 @@ struct GitService: Sendable {
     ///   - path: 可选仓库相对路径。
     ///   - maxCount: 最大提交数量。
     /// - Returns: 指定范围内的提交记录。
+    /// 解析 ISO8601 提交时间的共享格式化器；该类型线程安全，可跨任务复用。
+    private static let commitDateFormatter = ISO8601DateFormatter()
+
     private static func readCommits(
         repositoryURL: URL,
         reference: String?,
         path: String?,
         maxCount: Int
-    ) throws -> [GitCommit] {
+    ) async throws -> [GitCommit] {
         let format = "%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s"
         var arguments = [
             "log",
@@ -523,15 +543,22 @@ struct GitService: Sendable {
             arguments.append("--")
             arguments.append(path)
         }
-        let result = execute(
+        let result = await execute(
             arguments: arguments,
             in: repositoryURL
         )
-        if result.exitCode != 0 && result.standardError.contains("does not have any commits yet") {
-            return []
+        if result.exitCode != 0 {
+            // 用 rev-parse 判定空仓库，避免依赖会随 Git 版本变化的英文报错文案。
+            let headResult = await execute(
+                arguments: ["rev-parse", "--verify", "--quiet", "HEAD"],
+                in: repositoryURL
+            )
+            if headResult.exitCode != 0 {
+                return []
+            }
         }
         let output = try requireSuccess(result)
-        let formatter = ISO8601DateFormatter()
+        let formatter = commitDateFormatter
         return output
             .split(whereSeparator: \.isNewline)
             .compactMap { line in
@@ -564,13 +591,13 @@ struct GitService: Sendable {
     private static func readChanges(
         repositoryURL: URL,
         includeIgnored: Bool
-    ) throws -> [WorkingTreeChange] {
+    ) async throws -> [WorkingTreeChange] {
         var arguments = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
         if includeIgnored {
             arguments.append("--ignored=matching")
         }
         let output = try requireSuccess(
-            execute(arguments: arguments, in: repositoryURL)
+            await execute(arguments: arguments, in: repositoryURL)
         )
         let entries = output.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
         var changes: [WorkingTreeChange] = []
@@ -619,8 +646,8 @@ struct GitService: Sendable {
     private static func readOptionalConfig(
         key: String,
         repositoryURL: URL
-    ) -> String? {
-        let result = execute(arguments: ["config", "--get", key], in: repositoryURL)
+    ) async -> String? {
+        let result = await execute(arguments: ["config", "--get", key], in: repositoryURL)
         guard result.exitCode == 0 else {
             return nil
         }
@@ -639,11 +666,11 @@ struct GitService: Sendable {
         localReference: String,
         upstream: String?,
         repositoryURL: URL
-    ) throws -> (ahead: Int, behind: Int) {
+    ) async throws -> (ahead: Int, behind: Int) {
         guard let upstream, !upstream.isEmpty else {
             return (0, 0)
         }
-        let result = execute(
+        let result = await execute(
             arguments: ["rev-list", "--left-right", "--count", "\(localReference)...\(upstream)"],
             in: repositoryURL
         )
@@ -659,13 +686,91 @@ struct GitService: Sendable {
         return (values[0], values[1])
     }
 
+    /// 单条非流式 Git 命令允许的最长执行时间。
+    private static let executionTimeoutSeconds: TimeInterval = 120
+
+    /// 跨 Sendable 闭包传递 C 临时文件指针的封装。
+    private struct TemporaryFilePair: @unchecked Sendable {
+        let output: UnsafeMutablePointer<FILE>
+        let error: UnsafeMutablePointer<FILE>
+
+        func closeBoth() {
+            fclose(output)
+            fclose(error)
+        }
+    }
+
+    /// 记录一次进程执行过程中的超时与取消状态。
+    private final class ExecutionState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var timedOutValue = false
+        private var cancelledValue = false
+
+        var timedOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return timedOutValue
+        }
+
+        var cancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelledValue
+        }
+
+        func markTimedOut() {
+            lock.lock()
+            timedOutValue = true
+            lock.unlock()
+        }
+
+        func markCancelled() {
+            lock.lock()
+            cancelledValue = true
+            lock.unlock()
+        }
+    }
+
+    /// 生成剥离外部干扰变量后的 Git 进程环境。
+    ///
+    /// - Returns: 已移除 `GIT_DIR` 等仓库覆盖变量并附加固定行为变量的环境。
+    static func gitProcessEnvironment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        // 1. 剥离可能把命令重定向到其他仓库的继承变量，保证 `-C` 生效。
+        for key in [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"
+        ] {
+            environment.removeValue(forKey: key)
+        }
+        // 2. GIT_OPTIONAL_LOCKS=0 让状态读取不回写索引，避免刷新自触发文件事件。
+        return environment.merging(
+            [
+                "LC_ALL": "en_US.UTF-8",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_EDITOR": "/usr/bin/false",
+                "GIT_SEQUENCE_EDITOR": "/usr/bin/false",
+                "GIT_MERGE_AUTOEDIT": "no",
+                "GIT_OPTIONAL_LOCKS": "0"
+            ]
+        ) { _, newValue in newValue }
+    }
+
     /// 执行 Git 进程。
+    ///
+    /// 通过 `terminationHandler` 恢复 continuation，全程不阻塞任何线程，
+    /// 因此可以安全地在 Swift 并发协作线程池中调用。
     ///
     /// - Parameters:
     ///   - arguments: 不含 git 可执行文件的参数。
     ///   - repositoryURL: Git 仓库目录。
+    ///   - timeout: 超时秒数，超过后先 SIGTERM、稍后 SIGKILL。
     /// - Returns: 完整命令结果；调用方决定是否把非零退出码视为错误。
-    private static func execute(arguments: [String], in repositoryURL: URL) -> GitCommandResult {
+    private static func execute(
+        arguments: [String],
+        in repositoryURL: URL,
+        timeout: TimeInterval = executionTimeoutSeconds
+    ) async -> GitCommandResult {
         let process = Process()
         let command = formattedCommand(arguments: arguments)
         guard let outputFile = tmpfile() else {
@@ -686,10 +791,7 @@ struct GitService: Sendable {
                 exitCode: -1
             )
         }
-        defer {
-            fclose(outputFile)
-            fclose(errorFile)
-        }
+        let temporaryFiles = TemporaryFilePair(output: outputFile, error: errorFile)
         let outputHandle = FileHandle(
             fileDescriptor: fileno(outputFile),
             closeOnDealloc: false
@@ -700,45 +802,76 @@ struct GitService: Sendable {
         )
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", repositoryURL.path] + arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = outputHandle
         process.standardError = errorHandle
-        process.environment = ProcessInfo.processInfo.environment.merging(
-            [
-                "LC_ALL": "en_US.UTF-8",
-                "GIT_TERMINAL_PROMPT": "0",
-                "GIT_EDITOR": "/usr/bin/false",
-                "GIT_SEQUENCE_EDITOR": "/usr/bin/false",
-                "GIT_MERGE_AUTOEDIT": "no"
-            ]
-        ) { _, newValue in newValue }
+        process.environment = gitProcessEnvironment()
 
-        do {
-            // 1. 使用匿名临时文件承接双路输出，避免管道缓冲和并发线程互相等待。
-            try process.run()
-            process.waitUntilExit()
+        let state = ExecutionState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<GitCommandResult, Never>) in
+                // 1. 进程退出后在 GCD 回调线程读取临时文件并恢复 continuation。
+                process.terminationHandler = { finishedProcess in
+                    outputHandle.seek(toFileOffset: 0)
+                    errorHandle.seek(toFileOffset: 0)
+                    let output = outputHandle.readDataToEndOfFile()
+                    let error = errorHandle.readDataToEndOfFile()
+                    temporaryFiles.closeBoth()
+                    var errorText = String(decoding: error, as: UTF8.self)
+                    if state.timedOut {
+                        errorText += errorText.isEmpty ? "" : "\n"
+                        errorText += "命令执行超过 \(Int(timeout)) 秒，已被强制终止。"
+                    } else if state.cancelled {
+                        errorText += errorText.isEmpty ? "" : "\n"
+                        errorText += "命令已取消。"
+                    }
+                    continuation.resume(
+                        returning: GitCommandResult(
+                            command: command,
+                            standardOutput: String(decoding: output, as: UTF8.self),
+                            standardError: errorText,
+                            exitCode: finishedProcess.terminationStatus
+                        )
+                    )
+                }
 
-            // 2. Git 退出后重置文件偏移，再读取完整标准输出和标准错误。
-            fflush(outputFile)
-            fflush(errorFile)
-            rewind(outputFile)
-            rewind(errorFile)
-            let output = outputHandle.readDataToEndOfFile()
-            let error = errorHandle.readDataToEndOfFile()
+                do {
+                    // 2. 使用匿名临时文件承接双路输出，避免管道缓冲导致的写端阻塞。
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    temporaryFiles.closeBoth()
+                    continuation.resume(
+                        returning: GitCommandResult(
+                            command: command,
+                            standardOutput: "",
+                            standardError: error.localizedDescription,
+                            exitCode: -1
+                        )
+                    )
+                    return
+                }
 
-            // 3. 生成不可变结果，临时文件在离开作用域时自动删除。
-            return GitCommandResult(
-                command: command,
-                standardOutput: String(decoding: output, as: UTF8.self),
-                standardError: String(decoding: error, as: UTF8.self),
-                exitCode: process.terminationStatus
-            )
-        } catch {
-            return GitCommandResult(
-                command: command,
-                standardOutput: "",
-                standardError: error.localizedDescription,
-                exitCode: -1
-            )
+                // 3. 安排超时：先温和终止，短暂宽限后强制清理。
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                    guard process.isRunning else {
+                        return
+                    }
+                    state.markTimedOut()
+                    process.terminate()
+                    let processID = process.processIdentifier
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+                        if process.isRunning {
+                            Darwin.kill(processID, SIGKILL)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            state.markCancelled()
+            if process.isRunning {
+                process.terminate()
+            }
         }
     }
 
