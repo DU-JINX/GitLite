@@ -161,6 +161,13 @@ struct RootView: View {
         .onAppear {
             model.restoreWorkspaceIfAvailable()
         }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: NSApplication.didBecomeActiveNotification
+            )
+        ) { _ in
+            model.refreshAfterApplicationActivation()
+        }
     }
 
     @ViewBuilder
@@ -380,6 +387,7 @@ private struct AppearanceSettingsView: View {
 private struct NoticeOverlay: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isErrorExpanded = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -387,9 +395,21 @@ private struct NoticeOverlay: View {
             HStack {
                 Spacer()
                 if let error = model.errorMessage {
-                    notice(text: error, icon: "exclamationmark.triangle.fill", color: palette.danger)
+                    notice(
+                        title: "操作失败",
+                        text: error,
+                        icon: "exclamationmark.triangle.fill",
+                        color: palette.danger,
+                        allowsDetails: true
+                    )
                 } else if let success = model.successMessage {
-                    notice(text: success, icon: "checkmark.circle.fill", color: palette.success)
+                    notice(
+                        title: "操作成功",
+                        text: success,
+                        icon: "checkmark.circle.fill",
+                        color: palette.success,
+                        allowsDetails: false
+                    )
                 }
             }
             Spacer()
@@ -398,40 +418,147 @@ private struct NoticeOverlay: View {
         .padding(.trailing, 12)
         .animation(.easeInOut(duration: 0.18), value: model.errorMessage)
         .animation(.easeInOut(duration: 0.18), value: model.successMessage)
+        .onChange(of: model.errorMessage) { _, _ in
+            isErrorExpanded = false
+        }
     }
 
-    /// 构建一条通知。
+    /// 构建可自动隐藏并支持完整错误详情的通知。
     ///
     /// - Parameters:
+    ///   - title: 通知的简短状态标题。
     ///   - text: 通知内容。
     ///   - icon: SF Symbols 图标名。
     ///   - color: 语义状态色。
+    ///   - allowsDetails: 是否允许展开和复制完整内容。
     /// - Returns: 可关闭的通知视图。
-    private func notice(text: String, icon: String, color: Color) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-            Text(text)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(ThemePalette(scheme: colorScheme).primaryText)
-                .lineLimit(3)
-            Button {
-                model.dismissNotices()
-            } label: {
-                Image(systemName: "xmark")
+    private func notice(
+        title: String,
+        text: String,
+        icon: String,
+        color: Color,
+        allowsDetails: Bool
+    ) -> some View {
+        let palette = ThemePalette(scheme: colorScheme)
+        let hasLongDetails = allowsDetails && (
+            text.count > 120 || text.contains("\n")
+        )
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 28, height: 28)
+                    .background(color)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+
+                Text(title)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(palette.primaryText)
+
+                Spacer()
+
+                if hasLongDetails {
+                    Button(action: toggleErrorDetails) {
+                        Label(
+                            isErrorExpanded ? "收起" : "完整错误",
+                            systemImage: isErrorExpanded
+                                ? "chevron.up"
+                                : "chevron.down"
+                        )
+                        .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(color)
+                }
+
+                Button {
+                    model.dismissNotices()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(palette.secondaryText)
+                .help("关闭提示")
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(ThemePalette(scheme: colorScheme).secondaryText)
+
+            if isErrorExpanded && hasLongDetails {
+                ScrollView {
+                    Text(text)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(palette.primaryText)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 190)
+                .padding(9)
+                .background(palette.background)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(palette.border.opacity(0.75), lineWidth: 1)
+                )
+            } else {
+                Text(text)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.primaryText)
+                    .lineLimit(hasLongDetails ? 2 : 4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if hasLongDetails {
+                HStack {
+                    Text(
+                        isErrorExpanded
+                            ? "展开期间不会自动关闭"
+                            : "错误提示将在 6 秒后自动关闭"
+                    )
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.tertiaryText)
+                    Spacer()
+                    Button(action: { copyNoticeText(text) }) {
+                        Label("复制", systemImage: "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+                }
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: 520)
-        .background(ThemePalette(scheme: colorScheme).panelStrong)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(color.opacity(0.45), lineWidth: 1)
+        .padding(.vertical, 11)
+        .frame(
+            minWidth: 440,
+            maxWidth: isErrorExpanded ? 720 : 580,
+            alignment: .leading
         )
-        .shadow(color: Color.black.opacity(0.22), radius: 20, y: 8)
+        .background(palette.panelStrong)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(color.opacity(0.52), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.20), radius: 18, y: 7)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    /// 展开或收起完整错误，并同步暂停或恢复自动隐藏计时。
+    ///
+    /// - Returns: 无返回值。
+    private func toggleErrorDetails() {
+        isErrorExpanded.toggle()
+        model.setErrorNoticeInspection(isErrorExpanded)
+    }
+
+    /// 将完整通知内容复制到系统剪贴板。
+    ///
+    /// - Parameter text: 需要复制的通知文本。
+    /// - Returns: 无返回值。
+    private func copyNoticeText(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }

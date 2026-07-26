@@ -39,21 +39,6 @@ private indirect enum BranchTreeNode: Identifiable {
     }
 }
 
-/// IDEA 分支窗格支持的单击分支行为。
-private enum BranchSingleClickBehavior: String {
-    case updateFilter
-    case navigateToHead
-
-    var title: String {
-        switch self {
-        case .updateFilter:
-            return "更新分支筛选器"
-        case .navigateToHead:
-            return "导航到分支 Head"
-        }
-    }
-}
-
 /// 提交与变更页面共用的 IDEA 风格分支侧栏。
 struct CompactContextSidebarView: View {
     let isCollapsed: Bool
@@ -81,8 +66,8 @@ struct CompactContextSidebarView: View {
     @State private var worktreeNewBranchName = ""
     @AppStorage("branchGroupByDirectory") private var groupsBranchesByDirectory = true
     @AppStorage("branchShowTags") private var showsTagSection = true
-    @AppStorage("branchSingleClickBehavior")
-    private var singleClickBehavior = BranchSingleClickBehavior.updateFilter
+    @AppStorage("gitTerminalToolWindowExpanded")
+    private var isTerminalExpanded = false
 
     private var currentLocalBranch: GitBranch? {
         model.details?.localBranches.first(where: \.isCurrent)
@@ -430,6 +415,19 @@ struct CompactContextSidebarView: View {
                 setAllSections(expanded: true)
             }
 
+            railDivider(palette: palette)
+
+            CompactSidebarRailButton(
+                icon: "terminal",
+                helpText: isTerminalExpanded ? "收起 Git 终端" : "展开 Git 终端",
+                isEnabled: model.selectedRepository != nil,
+                palette: palette,
+                activeColor: isTerminalExpanded ? palette.accent : nil,
+                isActive: isTerminalExpanded
+            ) {
+                isTerminalExpanded.toggle()
+            }
+
             Spacer(minLength: 4)
 
             CompactSidebarRailButton(
@@ -469,43 +467,9 @@ struct CompactContextSidebarView: View {
     /// 构建 IDEA 分支窗格设置。
     ///
     /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 单击行为和标签显示设置。
+    /// - Returns: 标签显示设置。
     private func branchPaneSettings(palette: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("单击分支时")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.tertiaryText)
-                .padding(.horizontal, 8)
-
-            ForEach(
-                [
-                    BranchSingleClickBehavior.updateFilter,
-                    BranchSingleClickBehavior.navigateToHead
-                ],
-                id: \.rawValue
-            ) { behavior in
-                Button {
-                    singleClickBehavior = behavior
-                    showsBranchPaneSettings = false
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark")
-                            .opacity(singleClickBehavior == behavior ? 1 : 0)
-                        .frame(width: 14)
-                        Text(behavior.title)
-                        Spacer(minLength: 12)
-                    }
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.primaryText)
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            ThemeDivider()
-
             Button {
                 showsTagSection.toggle()
             } label: {
@@ -788,7 +752,6 @@ struct CompactContextSidebarView: View {
             leadingIndent: indent,
             onSelect: {
                 model.selectBranch(branch)
-                applySingleClickBehavior(to: branch)
             }
         )
         .contextMenu {
@@ -918,20 +881,6 @@ struct CompactContextSidebarView: View {
             return
         }
         model.navigateLogToBranchHead(branch)
-    }
-
-    /// 应用 IDEA 分支窗格设置中的单击行为。
-    ///
-    /// - Parameter branch: 用户刚刚选中的分支。
-    /// - Returns: 无返回值；不会签出或切换工作分支。
-    private func applySingleClickBehavior(to branch: GitBranch) {
-        switch singleClickBehavior {
-        case .updateFilter:
-            model.activeTab = .log
-            model.setLogReferenceFilter(branch.name)
-        case .navigateToHead:
-            model.navigateLogToBranchHead(branch)
-        }
     }
 
     /// 切换“仅显示我的分支”筛选，并保证所选分支仍然可见。
@@ -1228,10 +1177,14 @@ struct CompactContextSidebarView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else {
+                return
+            }
+            Task { @MainActor in
+                worktreePath = url.path
+            }
         }
-        worktreePath = url.path
     }
 
     /// 将文本复制到系统剪贴板。
@@ -1251,6 +1204,7 @@ private struct CompactSidebarRailButton: View {
     let isEnabled: Bool
     let palette: ThemePalette
     var activeColor: Color?
+    var isActive = false
     let action: () -> Void
 
     @State private var isHovering = false
@@ -1272,37 +1226,26 @@ private struct CompactSidebarRailButton: View {
                 )
                 .frame(width: 27, height: 25)
                 .background(
-                    isHovering && isEnabled
-                        ? palette.selection.opacity(0.82)
-                        : Color.clear
+                    isActive && isEnabled
+                        ? palette.selection
+                        : isHovering && isEnabled
+                            ? palette.selection.opacity(0.82)
+                            : Color.clear
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover(perform: updateHoverState)
-        .popover(
-            isPresented: $isHovering,
-            attachmentAnchor: .rect(.bounds),
-            arrowEdge: .leading
-        ) {
-            tooltipContent
-        }
+        .background(
+            NonBlockingTooltipAnchor(
+                text: helpText,
+                isPresented: isHovering
+            )
+        )
+        .help(helpText)
         .accessibilityLabel(helpText)
         .accessibilityValue(isEnabled ? "可用" : "不可用")
-    }
-
-    /// 构建无需等待即可出现的悬浮说明。
-    ///
-    /// - Returns: 与主题一致的紧凑说明浮层。
-    private var tooltipContent: some View {
-        Text(helpText)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(palette.primaryText)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .fixedSize()
-            .background(palette.panelStrong)
     }
 
     /// 根据鼠标是否位于按钮上即时显示或隐藏说明。
@@ -1311,6 +1254,169 @@ private struct CompactSidebarRailButton: View {
     /// - Returns: 无返回值。
     private func updateHoverState(_ hovering: Bool) {
         isHovering = hovering
+    }
+}
+
+/// 在独立且不接收鼠标事件的浮层中即时展示说明。
+private struct NonBlockingTooltipAnchor: NSViewRepresentable {
+    let text: String
+    let isPresented: Bool
+
+    /// 创建负责管理浮层窗口的协调器。
+    ///
+    /// - Returns: 当前说明锚点专用的协调器。
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    /// 创建跟随 SwiftUI 按钮尺寸的透明 AppKit 锚点。
+    ///
+    /// - Parameter context: 当前 representable 上下文。
+    /// - Returns: 用于计算屏幕坐标的透明视图。
+    func makeNSView(context: Context) -> NSView {
+        NSView()
+    }
+
+    /// 根据悬浮状态显示或隐藏非交互说明窗口。
+    ///
+    /// - Parameters:
+    ///   - nsView: 当前透明锚点。
+    ///   - context: 包含浮层协调器的上下文。
+    /// - Returns: 无返回值。
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.update(
+            text: text,
+            isPresented: isPresented,
+            anchorView: nsView
+        )
+    }
+
+    /// 销毁锚点时同步关闭说明窗口。
+    ///
+    /// - Parameters:
+    ///   - nsView: 即将销毁的透明锚点。
+    ///   - coordinator: 当前浮层协调器。
+    /// - Returns: 无返回值。
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.hide()
+    }
+
+    /// 管理单个说明窗口的创建、定位和销毁。
+    final class Coordinator {
+        private var panel: NSPanel?
+        private var displayedText = ""
+
+        /// 同步最新说明内容和显示状态。
+        ///
+        /// - Parameters:
+        ///   - text: 需要展示的说明。
+        ///   - isPresented: 当前是否处于悬浮状态。
+        ///   - anchorView: 用于计算屏幕位置的按钮锚点。
+        /// - Returns: 无返回值。
+        func update(
+            text: String,
+            isPresented: Bool,
+            anchorView: NSView
+        ) {
+            guard isPresented, !text.isEmpty else {
+                hide()
+                return
+            }
+            guard panel == nil || displayedText != text else {
+                return
+            }
+            show(text: text, anchorView: anchorView)
+        }
+
+        /// 关闭并释放当前说明窗口。
+        ///
+        /// - Returns: 无返回值。
+        func hide() {
+            panel?.orderOut(nil)
+            panel = nil
+            displayedText = ""
+        }
+
+        /// 创建不会获取焦点或拦截点击的说明窗口。
+        ///
+        /// - Parameters:
+        ///   - text: 需要展示的说明。
+        ///   - anchorView: 用于计算屏幕位置的按钮锚点。
+        /// - Returns: 无返回值。
+        private func show(text: String, anchorView: NSView) {
+            guard let parentWindow = anchorView.window else {
+                return
+            }
+            hide()
+
+            // 1. 使用系统外观创建自适应明暗主题的说明内容。
+            let hostingView = NSHostingView(
+                rootView: NonBlockingTooltipBubble(text: text)
+            )
+            hostingView.appearance = parentWindow.effectiveAppearance
+            hostingView.layoutSubtreeIfNeeded()
+            let fittingSize = hostingView.fittingSize
+
+            // 2. 创建不激活应用且完全忽略鼠标事件的浮层窗口。
+            let tooltipPanel = NSPanel(
+                contentRect: NSRect(origin: .zero, size: fittingSize),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            tooltipPanel.contentView = hostingView
+            tooltipPanel.appearance = parentWindow.effectiveAppearance
+            tooltipPanel.isOpaque = false
+            tooltipPanel.backgroundColor = .clear
+            tooltipPanel.hasShadow = true
+            tooltipPanel.ignoresMouseEvents = true
+            tooltipPanel.hidesOnDeactivate = false
+            tooltipPanel.level = .popUpMenu
+            tooltipPanel.collectionBehavior = [.transient, .ignoresCycle]
+
+            // 3. 优先放在按钮右侧，超出屏幕时自动切换到左侧并限制纵向范围。
+            let localRect = anchorView.convert(anchorView.bounds, to: nil)
+            let screenRect = parentWindow.convertToScreen(localRect)
+            var origin = NSPoint(
+                x: screenRect.maxX + 8,
+                y: screenRect.midY - fittingSize.height / 2
+            )
+            if let visibleFrame = parentWindow.screen?.visibleFrame {
+                if origin.x + fittingSize.width > visibleFrame.maxX - 8 {
+                    origin.x = screenRect.minX - fittingSize.width - 8
+                }
+                origin.y = min(
+                    max(origin.y, visibleFrame.minY + 8),
+                    visibleFrame.maxY - fittingSize.height - 8
+                )
+            }
+
+            // 4. 显示窗口但不改变当前按键窗口和点击目标。
+            tooltipPanel.setFrameOrigin(origin)
+            tooltipPanel.orderFront(nil)
+            panel = tooltipPanel
+            displayedText = text
+        }
+    }
+}
+
+/// 即时悬浮说明的主题化内容。
+private struct NonBlockingTooltipBubble: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .fixedSize()
+            .background(Color(nsColor: .windowBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
     }
 }
 

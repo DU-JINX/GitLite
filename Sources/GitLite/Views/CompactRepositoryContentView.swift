@@ -5,17 +5,26 @@ import SwiftUI
 struct RepositoryContentView: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("gitTerminalToolWindowExpanded")
+    private var isTerminalExpanded = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
-        Group {
-            if let repository = model.selectedRepository {
-                switch model.activeTab {
-                case .log:
-                    CompactCommitHistoryScreen(repository: repository)
-                case .changes:
-                    CompactChangesScreen(repository: repository)
+        VStack(spacing: 0) {
+            Group {
+                if let repository = model.selectedRepository {
+                    switch model.activeTab {
+                    case .log:
+                        CompactCommitHistoryScreen(repository: repository)
+                    case .changes:
+                        CompactChangesScreen(repository: repository)
+                    }
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if isTerminalExpanded {
+                GitTerminalPanel(isExpanded: $isTerminalExpanded)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -187,9 +196,11 @@ private struct CompactCommitHistoryScreen: View {
                 Button("拉取并变基 Pull") {
                     model.pullSelectedRepository()
                 }
+                .disabled(repository.isDetached)
                 Button(repository.ahead > 0 ? "推送 \(repository.ahead) 个提交" : "推送 Push") {
                     model.pushSelectedRepository()
                 }
+                .disabled(repository.isDetached)
                 Divider()
                 Button("刷新仓库状态") {
                     model.refreshSelectedRepository()
@@ -248,7 +259,6 @@ private struct CompactCommitHistoryScreen: View {
                     .stroke(model.commitSearchError == nil ? palette.border : palette.danger, lineWidth: 1)
             )
 
-            referenceMenu(palette: palette)
             authorMenu(palette: palette)
             dateMenu(palette: palette)
             pathMenu(palette: palette)
@@ -300,51 +310,6 @@ private struct CompactCommitHistoryScreen: View {
         .overlay(alignment: .bottom) {
             ThemeDivider()
         }
-    }
-
-    /// 构建分支筛选菜单。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 可选择全部、本地、远程与标签引用的菜单。
-    private func referenceMenu(palette: ThemePalette) -> some View {
-        Menu {
-            Button {
-                model.setLogReferenceFilter(nil)
-            } label: {
-                Label("全部引用", systemImage: model.logReferenceFilter == nil ? "checkmark" : "")
-            }
-            Divider()
-            Menu("本地") {
-                ForEach(model.details?.localBranches ?? []) { branch in
-                    Button(branch.name) {
-                        model.setLogReferenceFilter(branch.name)
-                    }
-                }
-            }
-            Menu("远程") {
-                ForEach(model.details?.remoteBranches ?? []) { branch in
-                    Button(branch.name) {
-                        model.setLogReferenceFilter(branch.name)
-                    }
-                }
-            }
-            if !(model.details?.tags.isEmpty ?? true) {
-                Menu("标签") {
-                    ForEach(model.details?.tags ?? []) { tag in
-                        Button(tag.name) {
-                            model.setLogReferenceFilter(tag.name)
-                        }
-                    }
-                }
-            }
-        } label: {
-            Text(model.logReferenceFilter ?? "分支")
-                .font(.system(size: 12))
-                .lineLimit(1)
-                .frame(maxWidth: 88)
-        }
-        .menuStyle(.borderlessButton)
-        .help("按分支或标签筛选")
     }
 
     /// 构建作者筛选菜单。
@@ -738,7 +703,9 @@ private struct CompactChangesScreen: View {
 
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var groupingModes: Set<IdeaChangeGroupingMode> = []
+    @State private var groupingModes: Set<IdeaChangeGroupingMode> = [
+        .directory, .module
+    ]
     @State private var expandedSectionIDs: Set<String> = [
         "staged", "changed", "untracked", "ignored"
     ]
@@ -854,6 +821,14 @@ private struct CompactChangesScreen: View {
                     : "\(change.path) 的工作区修改将被还原。"
             )
         }
+        .onAppear(perform: enableDefaultGrouping)
+    }
+
+    /// 每次进入变更页时默认启用目录和模块分组。
+    ///
+    /// - Returns: 无返回值。
+    private func enableDefaultGrouping() {
+        groupingModes = [.directory, .module]
     }
 
     /// 构建 GitLite 左侧变更与提交工具区。
@@ -1538,7 +1513,12 @@ private struct CompactChangesScreen: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!canCommit)
+                .disabled(!canCommit || model.selectedRepository?.isDetached == true)
+                .help(
+                    model.selectedRepository?.isDetached == true
+                        ? "Detached HEAD 请先创建本地分支"
+                        : "提交后推送当前分支"
+                )
                 Spacer()
             }
         }

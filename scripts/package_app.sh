@@ -10,13 +10,29 @@ stage_root="$(mktemp -d)"
 trap 'rm -rf "${stage_root}"' EXIT
 app_dir="${stage_root}/GitLite.app"
 dist_app_dir="dist/GitLite.app"
+installed_app_dir="/Applications/GitLite.app"
 contents_dir="${app_dir}/Contents"
 macos_dir="${contents_dir}/MacOS"
 resources_dir="${contents_dir}/Resources"
 app_executable_path="${PWD}/${dist_app_dir}/Contents/MacOS/GitLite"
+installed_executable_path="${installed_app_dir}/Contents/MacOS/GitLite"
 if ps -axo command= | awk -v executable="${app_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
-  echo "GitLite 正在运行，请先退出应用再重新打包。" >&2
+  echo "dist 中的 GitLite 正在运行，请先退出应用再重新打包：${app_executable_path}" >&2
   exit 1
+fi
+if ps -axo command= | awk -v executable="${installed_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+  echo "检测到已安装的 GitLite 正在运行，正在正常退出应用。"
+  osascript -e 'tell application id "cn.gitlite.desktop" to quit'
+  for _ in {1..50}; do
+    if ! ps -axo command= | awk -v executable="${installed_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+      break
+    fi
+    sleep 0.1
+  done
+  if ps -axo command= | awk -v executable="${installed_executable_path}" '$0 == executable { found = 1 } END { exit !found }'; then
+    echo "GitLite 未能正常退出，请保存当前输入后手动退出应用。" >&2
+    exit 1
+  fi
 fi
 mkdir -p "${macos_dir}" "${resources_dir}"
 
@@ -57,5 +73,31 @@ if ! codesign --verify --deep --strict --verbose=2 "${dist_app_dir}"; then
   echo "警告：FileProvider 再次写入本地 App 扩展属性；分发 ZIP 已通过严格签名校验。" >&2
 fi
 
+# 9. 原子更新“应用程序”目录并注册到 Launch Services，确保应用搜索打开最新版。
+install_stage_dir="/Applications/.GitLite.installing.$$.app"
+install_backup_dir="/Applications/.GitLite.backup.$$.app"
+rm -rf "${install_stage_dir}" "${install_backup_dir}"
+/usr/bin/ditto --norsrc "${app_dir}" "${install_stage_dir}"
+xattr -cr "${install_stage_dir}"
+codesign --force --deep --sign - "${install_stage_dir}"
+codesign --verify --deep --strict --verbose=2 "${install_stage_dir}"
+if [[ -d "${installed_app_dir}" ]]; then
+  mv "${installed_app_dir}" "${install_backup_dir}"
+fi
+if mv "${install_stage_dir}" "${installed_app_dir}"; then
+  rm -rf "${install_backup_dir}"
+else
+  if [[ -d "${install_backup_dir}" ]]; then
+    mv "${install_backup_dir}" "${installed_app_dir}"
+  fi
+  echo "无法更新 ${installed_app_dir}，已恢复原版本。" >&2
+  exit 1
+fi
+touch "${installed_app_dir}"
+codesign --verify --deep --strict --verbose=2 "${installed_app_dir}"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+  -f "${installed_app_dir}"
+
 echo "${dist_app_dir}"
 echo "${archive_path}"
+echo "${installed_app_dir}"

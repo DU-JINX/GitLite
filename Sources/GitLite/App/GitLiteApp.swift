@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// GitLite macOS 应用入口。
@@ -11,6 +12,9 @@ struct GitLiteApp: App {
                 .environmentObject(model)
                 .preferredColorScheme(model.themeMode.colorScheme)
                 .frame(minWidth: 1180, minHeight: 720)
+                .onDisappear {
+                    model.prepareForTermination()
+                }
         }
         .defaultSize(width: 1440, height: 900)
         .windowStyle(.hiddenTitleBar)
@@ -21,6 +25,13 @@ struct GitLiteApp: App {
                     model.chooseWorkspace()
                 }
                 .keyboardShortcut("o", modifiers: [.command])
+            }
+            CommandGroup(replacing: .appTermination) {
+                Button("退出 GitLite") {
+                    model.prepareForTermination()
+                    NSApplication.shared.terminate(nil)
+                }
+                .keyboardShortcut("q", modifiers: [.command])
             }
         }
     }

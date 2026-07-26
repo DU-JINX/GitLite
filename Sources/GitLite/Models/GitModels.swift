@@ -123,10 +123,29 @@ struct RepositorySummary: Identifiable, Hashable, Sendable {
     let path: String
     let currentBranch: String
     let upstream: String?
+    let remoteNames: [String]
     let ahead: Int
     let behind: Int
     let changedFiles: Int
     let isDetached: Bool
+    let hasCommits: Bool
+
+    /// 返回当前仓库适合用于首次推送的远程名。
+    ///
+    /// - Returns: 优先返回上游远程或 origin；仅有一个远程时返回该远程，否则返回空。
+    var preferredPushRemote: String? {
+        if let upstreamRemote = upstream?
+            .split(separator: "/", maxSplits: 1)
+            .first
+            .map(String.init),
+           !upstreamRemote.isEmpty {
+            return upstreamRemote
+        }
+        if remoteNames.contains("origin") {
+            return "origin"
+        }
+        return remoteNames.count == 1 ? remoteNames[0] : nil
+    }
 
     var syncLabel: String {
         if ahead == 0 && behind == 0 {
@@ -283,12 +302,29 @@ struct GitCommandResult: Sendable {
     }
 }
 
+/// 表示底部 Git 终端中的一次命令执行记录。
+struct GitTerminalEntry: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let repositoryName: String
+    let command: String
+    let startedAt: Date
+    var output: String
+    var exitCode: Int32?
+
+    /// 当前命令是否仍在执行。
+    var isRunning: Bool {
+        exitCode == nil
+    }
+}
+
 /// 定义 GitLite 可展示的错误。
 enum GitLiteError: LocalizedError {
     case invalidWorkspace(String)
     case invalidRepository(String)
     case invalidCommand(String)
     case commandFailed(command: String, message: String)
+    case commandCancelled(String)
+    case commandTimedOut(String)
 
     var errorDescription: String? {
         switch self {
@@ -300,6 +336,10 @@ enum GitLiteError: LocalizedError {
             return "Git 命令格式错误：\(message)"
         case .commandFailed(let command, let message):
             return "\(command) 执行失败：\(message)"
+        case .commandCancelled(let command):
+            return "\(command) 已终止。"
+        case .commandTimedOut(let command):
+            return "\(command) 超过 120 秒，已自动终止。"
         }
     }
 }

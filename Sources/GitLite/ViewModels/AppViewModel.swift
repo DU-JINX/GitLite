@@ -21,6 +21,7 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isLoadingLog = false
     @Published private(set) var isRunningCommand = false
     @Published private(set) var showIgnoredChanges = false
+    @Published private(set) var terminalEntries: [GitTerminalEntry] = []
     @Published var activeTab: WorkspaceTab = .log
     @Published var repositorySearch = ""
     @Published var branchSearch = ""
@@ -34,9 +35,18 @@ final class AppViewModel: ObservableObject {
     @Published var logSortOrder: GitLogSortOrder = .newestFirst
     @Published var changeSearch = ""
     @Published var commitMessage = ""
+    @Published var terminalInput = ""
     @Published var branchComparison: GitBranchComparison?
-    @Published var errorMessage: String?
-    @Published var successMessage: String?
+    @Published var errorMessage: String? {
+        didSet {
+            scheduleErrorNoticeDismissal(for: errorMessage)
+        }
+    }
+    @Published var successMessage: String? {
+        didSet {
+            scheduleSuccessNoticeDismissal(for: successMessage)
+        }
+    }
     @Published var themeMode: ThemeMode {
         didSet {
             defaults.set(themeMode.rawValue, forKey: Keys.themeMode)
@@ -75,6 +85,17 @@ final class AppViewModel: ObservableObject {
     private let gitService = GitService()
     private let workspaceScanner = WorkspaceScanner()
     private var detailsTask: Task<Void, Never>?
+    private var diffTask: Task<Void, Never>?
+    private var commandTask: Task<Void, Never>?
+    private var externalRefreshTask: Task<Void, Never>?
+    private var repositoryWatcher: RepositoryFileWatcher?
+    private var ignoreRepositoryEventsUntil = Date.distantPast
+    private var refreshGeneration = 0
+    private var logLoadGeneration = 0
+    private var errorNoticeDismissalTask: Task<Void, Never>?
+    private var successNoticeDismissalTask: Task<Void, Never>?
+    private static let terminalEntryLimit = 200
+    private static let terminalOutputCharacterLimit = 300_000
 
     /// 创建应用状态并加载持久化外观设置。
     ///
@@ -263,11 +284,13 @@ final class AppViewModel: ObservableObject {
         if !workspacePath.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: workspacePath)
         }
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return
-        }
-        Task {
-            await loadWorkspace(path: url.path)
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                await self?.loadWorkspace(path: url.path)
+            }
         }
     }
 
@@ -282,17 +305,24 @@ final class AppViewModel: ObservableObject {
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.image]
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    return
+                }
+                guard let image = NSImage(contentsOf: url) else {
+                    errorMessage = "无法读取所选图片。"
+                    return
+                }
+                backgroundImage = image
+                backgroundPath = url.path
+                backgroundOpacity = max(backgroundOpacity, 0.72)
+                successMessage = "背景图片已更新。"
+            }
         }
-        guard let image = NSImage(contentsOf: url) else {
-            errorMessage = "无法读取所选图片。"
-            return
-        }
-        backgroundImage = image
-        backgroundPath = url.path
-        backgroundOpacity = max(backgroundOpacity, 0.72)
-        successMessage = "背景图片已更新。"
     }
 
     /// 清除自定义背景。
@@ -311,15 +341,18 @@ final class AppViewModel: ObservableObject {
     func loadWorkspace(path: String) async {
         // 1. 切换到扫描状态并清理旧提示。
         isScanning = true
+        repositoryWatcher?.stop()
+        repositoryWatcher = nil
         errorMessage = nil
         successMessage = nil
         let previousSelection = defaults.string(forKey: Keys.selectedRepositoryPath)
 
         do {
             // 2. 扫描真实仓库并保存工作区路径。
-            let foundRepositories = try await workspaceScanner.scan(
+            let scanResult = try await workspaceScanner.scan(
                 workspaceURL: URL(fileURLWithPath: path)
             )
+            let foundRepositories = scanResult.repositories
             repositories = foundRepositories
             defaults.set(path, forKey: Keys.workspacePath)
 
@@ -332,11 +365,22 @@ final class AppViewModel: ObservableObject {
 
             // 4. 加载所选仓库详情或呈现真实空状态。
             if let nextSelection {
+                startWatching(repository: nextSelection)
                 await loadDetails(for: nextSelection)
             } else {
                 details = nil
                 selectedChangeID = nil
                 selectedDiff = ""
+            }
+            if !scanResult.warnings.isEmpty, errorMessage == nil {
+                let preview = scanResult.warnings.prefix(3).joined(separator: "\n")
+                let remainder = scanResult.warnings.count - min(
+                    scanResult.warnings.count,
+                    3
+                )
+                errorMessage = remainder > 0
+                    ? "扫描完成，但有 \(scanResult.warnings.count) 个目录读取失败：\n\(preview)\n另有 \(remainder) 个错误。"
+                    : "扫描完成，但有目录读取失败：\n\(preview)"
             }
         } catch {
             repositories = []
@@ -369,6 +413,7 @@ final class AppViewModel: ObservableObject {
         resetLogFilters()
         selectedRepositoryID = repository.id
         defaults.set(repository.id, forKey: Keys.selectedRepositoryPath)
+        startWatching(repository: repository)
         detailsTask?.cancel()
         detailsTask = Task {
             await loadDetails(for: repository)
@@ -611,6 +656,23 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    /// 应用重新回到前台时刷新当前仓库的真实状态。
+    ///
+    /// - Returns: 无返回值；命令或扫描进行中不会启动并发刷新。
+    func refreshAfterApplicationActivation() {
+        guard let repository = selectedRepository,
+              !isRunningCommand,
+              !isScanning,
+              !isLoadingDetails,
+              !isLoadingLog else {
+            return
+        }
+        externalRefreshTask?.cancel()
+        externalRefreshTask = Task {
+            await refresh(repository: repository)
+        }
+    }
+
     /// 执行 Fetch。
     ///
     /// - Returns: 无返回值。
@@ -622,19 +684,27 @@ final class AppViewModel: ObservableObject {
     ///
     /// - Returns: 无返回值。
     func pullSelectedRepository() {
+        guard selectedRepository?.isDetached == false else {
+            errorMessage = "当前处于 Detached HEAD，请先创建或切换到本地分支后再拉取。"
+            return
+        }
         runAndRefresh(arguments: ["pull", "--rebase", "--autostash"])
     }
 
-    /// 推送当前分支；没有上游时自动设置 origin 上游。
+    /// 推送当前分支；没有上游时使用仓库中明确可判断的首选远程。
     ///
     /// - Returns: 无返回值。
     func pushSelectedRepository() {
         guard let repository = selectedRepository else {
             return
         }
-        let arguments = repository.upstream == nil
-            ? ["push", "-u", "origin", repository.currentBranch]
-            : ["push"]
+        guard !repository.isDetached else {
+            errorMessage = "当前处于 Detached HEAD，请先创建或切换到本地分支后再推送。"
+            return
+        }
+        guard let arguments = currentPushArguments(for: repository) else {
+            return
+        }
         runAndRefresh(arguments: arguments)
     }
 
@@ -772,14 +842,17 @@ final class AppViewModel: ObservableObject {
     /// - Parameter branch: 需要推送的本地分支。
     /// - Returns: 无返回值。
     func push(branch: GitBranch) {
-        guard !branch.isRemote else {
+        guard !branch.isRemote, let repository = selectedRepository else {
             return
         }
         if branch.isCurrent {
             pushSelectedRepository()
             return
         }
-        runAndRefresh(arguments: ["push", "origin", "\(branch.name):\(branch.name)"])
+        guard let arguments = pushArguments(for: branch, repository: repository) else {
+            return
+        }
+        runAndRefresh(arguments: arguments)
     }
 
     /// 获取指定本地分支对应的上游远程引用。
@@ -941,7 +1014,11 @@ final class AppViewModel: ObservableObject {
         guard branch.isRemote, let parts = remoteParts(for: branch) else {
             return
         }
-        runAndRefresh(arguments: ["push", parts.remote, "--delete", parts.branch])
+        runAndRefresh(
+            arguments: ["push", parts.remote, "--delete", parts.branch]
+        ) { [weak self] in
+            self?.clearDeletedBranchSelection(branch)
+        }
     }
 
     /// 删除指定本地分支。
@@ -952,7 +1029,9 @@ final class AppViewModel: ObservableObject {
         guard !branch.isRemote, !branch.isCurrent else {
             return
         }
-        runAndRefresh(arguments: ["branch", "-d", branch.name])
+        runAndRefresh(arguments: ["branch", "-d", branch.name]) { [weak self] in
+            self?.clearDeletedBranchSelection(branch)
+        }
     }
 
     /// 从指定提交创建并切换到新分支。
@@ -1027,14 +1106,30 @@ final class AppViewModel: ObservableObject {
         guard let repository = selectedRepository else {
             return
         }
-        Task {
+        let repositoryID = repository.id
+        let changeID = change.id
+        diffTask?.cancel()
+        diffTask = Task {
             do {
-                selectedDiff = try await gitService.readDiff(
+                let diff = try await gitService.readDiff(
                     for: change,
                     scope: nextScope,
                     at: URL(fileURLWithPath: repository.path)
                 )
+                guard !Task.isCancelled,
+                      selectedRepositoryID == repositoryID,
+                      selectedChangeID == changeID,
+                      selectedChangeDiffScope == nextScope else {
+                    return
+                }
+                selectedDiff = diff
             } catch {
+                guard !Task.isCancelled,
+                      selectedRepositoryID == repositoryID,
+                      selectedChangeID == changeID,
+                      selectedChangeDiffScope == nextScope else {
+                    return
+                }
                 selectedDiff = ""
                 errorMessage = error.localizedDescription
             }
@@ -1080,10 +1175,13 @@ final class AppViewModel: ObservableObject {
     /// - Returns: 无返回值。
     func unstage(_ changes: [WorkingTreeChange]) {
         let paths = changes.filter(\.hasStagedChanges).map(\.path)
-        guard !paths.isEmpty else {
+        guard !paths.isEmpty, let repository = selectedRepository else {
             return
         }
-        runAndRefresh(arguments: ["restore", "--staged", "--"] + paths)
+        let arguments = repository.hasCommits
+            ? ["restore", "--staged", "--"] + paths
+            : ["rm", "--cached", "--"] + paths
+        runAndRefresh(arguments: arguments)
     }
 
     /// 放弃指定文件的工作区修改。
@@ -1157,14 +1255,86 @@ final class AppViewModel: ObservableObject {
             }
             return
         }
-        let pushArguments = repository.upstream == nil
-            ? ["push", "-u", "origin", repository.currentBranch]
-            : ["push"]
+        guard !repository.isDetached else {
+            errorMessage = "Detached HEAD 可以提交，但不能直接“提交并推送”；请先创建本地分支。"
+            return
+        }
+        guard let pushArguments = currentPushArguments(for: repository) else {
+            return
+        }
         runSequenceAndRefresh(
-            argumentsSequence: [commitArguments, pushArguments]
+            argumentsSequence: [commitArguments, pushArguments],
+            stepCompletion: { [weak self] index, _ in
+                if index == 0 {
+                    self?.commitMessage = ""
+                }
+            }
         ) { [weak self] in
             self?.commitMessage = ""
         }
+    }
+
+    /// 执行底部终端输入的 Git 子命令。
+    ///
+    /// - Returns: 无返回值；命令、输出和退出码会写入终端历史。
+    func runTerminalInput() {
+        let input = terminalInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else {
+            return
+        }
+        guard !isRunningCommand else {
+            return
+        }
+        do {
+            let arguments = try gitService.parseCommandInput(input)
+            terminalInput = ""
+            runAndRefresh(arguments: arguments)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// 清空已完成的终端命令历史。
+    ///
+    /// - Returns: 无返回值；命令执行期间不会清除正在更新的记录。
+    func clearTerminalHistory() {
+        guard !isRunningCommand else {
+            return
+        }
+        terminalEntries.removeAll()
+    }
+
+    /// 终止当前正在执行的 Git 命令或命令序列。
+    ///
+    /// - Returns: 无返回值；进程取消完成后会刷新真实仓库状态。
+    func cancelRunningCommand() {
+        guard isRunningCommand else {
+            return
+        }
+        commandTask?.cancel()
+    }
+
+    /// 在窗口关闭或应用退出前停止监听、后台读取和 Git 子进程。
+    ///
+    /// - Returns: 无返回值；所有任务均通过取消机制结束，不修改仓库内容。
+    func prepareForTermination() {
+        // 1. 先停止会继续产生刷新请求的文件监听。
+        repositoryWatcher?.stop()
+        repositoryWatcher = nil
+
+        // 2. 取消仍可能访问仓库或网络的任务。
+        commandTask?.cancel()
+        detailsTask?.cancel()
+        diffTask?.cancel()
+        externalRefreshTask?.cancel()
+
+        // 3. 取消只负责界面提示的延迟任务。
+        errorNoticeDismissalTask?.cancel()
+        successNoticeDismissalTask?.cancel()
+
+        // 4. 使已发出的异步刷新结果失效。
+        refreshGeneration += 1
+        logLoadGeneration += 1
     }
 
     /// 清除当前提示。
@@ -1173,6 +1343,64 @@ final class AppViewModel: ObservableObject {
     func dismissNotices() {
         errorMessage = nil
         successMessage = nil
+    }
+
+    /// 在用户展开错误详情时暂停自动隐藏，收起后重新计时。
+    ///
+    /// - Parameter isInspecting: 用户当前是否正在查看完整错误。
+    /// - Returns: 无返回值。
+    func setErrorNoticeInspection(_ isInspecting: Bool) {
+        if isInspecting {
+            errorNoticeDismissalTask?.cancel()
+        } else {
+            scheduleErrorNoticeDismissal(for: errorMessage)
+        }
+    }
+
+    /// 为最新错误提示安排六秒后的自动隐藏。
+    ///
+    /// - Parameter message: 当前错误提示；为空时仅取消之前的隐藏任务。
+    /// - Returns: 无返回值。
+    private func scheduleErrorNoticeDismissal(for message: String?) {
+        errorNoticeDismissalTask?.cancel()
+        guard let message else {
+            errorNoticeDismissalTask = nil
+            return
+        }
+        errorNoticeDismissalTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(6))
+            } catch {
+                return
+            }
+            guard let self, self.errorMessage == message else {
+                return
+            }
+            self.errorMessage = nil
+        }
+    }
+
+    /// 为最新成功提示安排三秒后的自动隐藏。
+    ///
+    /// - Parameter message: 当前成功提示；为空时仅取消之前的隐藏任务。
+    /// - Returns: 无返回值。
+    private func scheduleSuccessNoticeDismissal(for message: String?) {
+        successNoticeDismissalTask?.cancel()
+        guard let message else {
+            successNoticeDismissalTask = nil
+            return
+        }
+        successNoticeDismissalTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch {
+                return
+            }
+            guard let self, self.successMessage == message else {
+                return
+            }
+            self.successMessage = nil
+        }
     }
 
     /// 生成提交搜索使用的统一文本。
@@ -1206,6 +1434,8 @@ final class AppViewModel: ObservableObject {
     ///
     /// - Returns: 无返回值。
     private func resetLogFilters() {
+        logLoadGeneration &+= 1
+        isLoadingLog = false
         logReferenceFilter = nil
         logAuthorFilter = nil
         logDateFilter = .all
@@ -1220,16 +1450,22 @@ final class AppViewModel: ObservableObject {
     /// - Parameter repository: 日志所属仓库。
     /// - Returns: 无返回值；结果写入当前详情。
     private func loadScopedLog(for repository: RepositorySummary) async {
+        logLoadGeneration &+= 1
+        let generation = logLoadGeneration
+        let reference = logReferenceFilter
+        let path = logPathFilter
         isLoadingLog = true
         do {
             let commits = try await gitService.readCommits(
                 at: URL(fileURLWithPath: repository.path),
-                reference: logReferenceFilter,
-                path: logPathFilter.isEmpty ? nil : logPathFilter,
+                reference: reference,
+                path: path.isEmpty ? nil : path,
                 maxCount: 500
             )
-            guard selectedRepositoryID == repository.id else {
-                isLoadingLog = false
+            guard generation == logLoadGeneration,
+                  selectedRepositoryID == repository.id,
+                  logReferenceFilter == reference,
+                  logPathFilter == path else {
                 return
             }
             replaceCommits(commits)
@@ -1239,10 +1475,14 @@ final class AppViewModel: ObservableObject {
             } else {
                 selectedCommitID = nil
             }
-        } catch {
+        } catch where generation == logLoadGeneration {
             errorMessage = error.localizedDescription
+        } catch {
+            return
         }
-        isLoadingLog = false
+        if generation == logLoadGeneration {
+            isLoadingLog = false
+        }
     }
 
     /// 在保留分支、标签和工作区变更的前提下替换日志记录。
@@ -1278,6 +1518,75 @@ final class AppViewModel: ObservableObject {
             $0.name.localizedCaseInsensitiveContains(branchSearch)
                 || ($0.upstream?.localizedCaseInsensitiveContains(branchSearch) ?? false)
         }
+    }
+
+    /// 删除分支成功后清理指向该分支的选择和日志范围。
+    ///
+    /// - Parameter branch: 已被 Git 成功删除的本地或远程分支。
+    /// - Returns: 无返回值；后续刷新会选择真实存在的当前分支。
+    private func clearDeletedBranchSelection(_ branch: GitBranch) {
+        // 1. 清除已经失效的分支选择，让刷新流程选择当前本地分支。
+        if selectedBranchID == branch.id {
+            selectedBranchID = nil
+        }
+
+        // 2. 仅在日志范围真实引用被删分支时移除筛选，保留其他手动范围。
+        guard let logReferenceFilter else {
+            return
+        }
+        let comparedReferences = logReferenceFilter.components(separatedBy: "...")
+        if comparedReferences.contains(branch.name) {
+            self.logReferenceFilter = nil
+            selectedCommitID = nil
+        }
+    }
+
+    /// 生成当前分支的安全推送参数。
+    ///
+    /// - Parameter repository: 当前所选仓库概要。
+    /// - Returns: 已有上游时返回普通推送；首次推送无法唯一确定远程时返回空并提示用户。
+    private func currentPushArguments(
+        for repository: RepositorySummary
+    ) -> [String]? {
+        if repository.upstream != nil {
+            return ["push"]
+        }
+        guard let remote = repository.preferredPushRemote else {
+            errorMessage = repository.remoteNames.isEmpty
+                ? "当前仓库没有可用远程，请先通过 Git 配置远程。"
+                : "当前仓库有多个远程且没有 origin，请先在终端明确执行 git push -u <远程> <分支>。"
+            return nil
+        }
+        return ["push", "-u", remote, repository.currentBranch]
+    }
+
+    /// 生成指定非当前本地分支的安全推送参数。
+    ///
+    /// - Parameters:
+    ///   - branch: 需要推送的本地分支。
+    ///   - repository: 分支所属仓库概要。
+    /// - Returns: 优先遵循该分支上游；首次推送无法唯一确定远程时返回空并提示用户。
+    private func pushArguments(
+        for branch: GitBranch,
+        repository: RepositorySummary
+    ) -> [String]? {
+        if let upstream = branch.upstream {
+            guard let parts = remoteParts(reference: upstream) else {
+                return nil
+            }
+            return [
+                "push",
+                parts.remote,
+                "\(branch.name):\(parts.branch)"
+            ]
+        }
+        guard let remote = repository.preferredPushRemote else {
+            errorMessage = repository.remoteNames.isEmpty
+                ? "当前仓库没有可用远程，请先通过 Git 配置远程。"
+                : "\(branch.name) 没有上游，且仓库存在多个候选远程，请在终端明确指定远程。"
+            return nil
+        }
+        return ["push", "-u", remote, "\(branch.name):\(branch.name)"]
     }
 
     /// 拆分远程分支的远程名与分支名。
@@ -1337,6 +1646,9 @@ final class AppViewModel: ObservableObject {
     /// - Parameter repository: 需要刷新的仓库。
     /// - Returns: 无返回值。
     private func refresh(repository: RepositorySummary) async {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        ignoreRepositoryEventsUntil = Date().addingTimeInterval(2)
         do {
             async let refreshedSummary = gitService.readSummary(
                 at: URL(fileURLWithPath: repository.path)
@@ -1346,6 +1658,9 @@ final class AppViewModel: ObservableObject {
                 includeIgnored: showIgnoredChanges
             )
             let (summary, loadedDetails) = try await (refreshedSummary, refreshedDetails)
+            guard generation == refreshGeneration else {
+                return
+            }
             if let index = repositories.firstIndex(where: { $0.id == repository.id }) {
                 repositories[index] = summary
             }
@@ -1376,8 +1691,48 @@ final class AppViewModel: ObservableObject {
                 self.selectedChangeID = nil
                 selectedDiff = ""
             }
-        } catch {
+        } catch where generation == refreshGeneration {
             errorMessage = error.localizedDescription
+        } catch {
+            return
+        }
+    }
+
+    /// 切换为监听指定仓库的递归文件变化。
+    ///
+    /// - Parameter repository: 需要自动刷新的仓库概要。
+    /// - Returns: 无返回值；旧仓库监听会先被释放。
+    private func startWatching(repository: RepositorySummary) {
+        repositoryWatcher?.stop()
+        let repositoryID = repository.id
+        let watcher = RepositoryFileWatcher(
+            repositoryPath: repository.path
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleRepositoryFileEvent(repositoryID: repositoryID)
+            }
+        }
+        repositoryWatcher = watcher
+        watcher.start()
+    }
+
+    /// 合并外部文件事件并刷新仍处于选中状态的仓库。
+    ///
+    /// - Parameter repositoryID: 产生文件事件时所监听的仓库标识。
+    /// - Returns: 无返回值；应用自身刷新和 Git 命令产生的事件会被抑制。
+    private func handleRepositoryFileEvent(repositoryID: String) {
+        guard Date() >= ignoreRepositoryEventsUntil,
+              repositoryID == selectedRepositoryID,
+              let repository = selectedRepository,
+              !isRunningCommand,
+              !isScanning,
+              !isLoadingDetails,
+              !isLoadingLog else {
+            return
+        }
+        externalRefreshTask?.cancel()
+        externalRefreshTask = Task {
+            await refresh(repository: repository)
         }
     }
 
@@ -1395,30 +1750,31 @@ final class AppViewModel: ObservableObject {
             errorMessage = "请先选择仓库。"
             return
         }
+        guard !isRunningCommand else {
+            errorMessage = "已有 Git 命令正在执行，请稍候。"
+            return
+        }
         isRunningCommand = true
         errorMessage = nil
         successMessage = nil
-        Task {
+        commandTask = Task {
+            var operationError: String?
             do {
-                let result = try await gitService.run(
+                let result = try await executeTrackedGitCommand(
                     arguments: arguments,
-                    at: URL(fileURLWithPath: repository.path)
+                    repository: repository
                 )
-                guard result.exitCode == 0 else {
-                    throw GitLiteError.commandFailed(
-                        command: result.command,
-                        message: result.standardError.isEmpty
-                            ? "退出码 \(result.exitCode)"
-                            : result.standardError
-                    )
-                }
                 completion?()
                 successMessage = "\(result.command) 执行完成。"
-                await refresh(repository: repository)
             } catch {
-                errorMessage = error.localizedDescription
+                operationError = error.localizedDescription
+            }
+            await refresh(repository: repository)
+            if let operationError {
+                errorMessage = operationError
             }
             isRunningCommand = false
+            commandTask = nil
         }
     }
 
@@ -1426,10 +1782,12 @@ final class AppViewModel: ObservableObject {
     ///
     /// - Parameters:
     ///   - argumentsSequence: 按执行顺序排列的 Git 参数数组。
+    ///   - stepCompletion: 每一步成功后执行的可选主线程回调。
     ///   - completion: 全部成功后执行的可选主线程回调。
     /// - Returns: 无返回值。
     private func runSequenceAndRefresh(
         argumentsSequence: [[String]],
+        stepCompletion: ((Int, GitCommandResult) -> Void)? = nil,
         completion: (() -> Void)? = nil
     ) {
         guard !argumentsSequence.isEmpty else {
@@ -1439,38 +1797,172 @@ final class AppViewModel: ObservableObject {
             errorMessage = "请先选择仓库。"
             return
         }
+        guard !isRunningCommand else {
+            errorMessage = "已有 Git 命令正在执行，请稍候。"
+            return
+        }
         // 1. 锁定仓库并清除上一轮命令提示。
         isRunningCommand = true
         errorMessage = nil
         successMessage = nil
-        Task {
+        commandTask = Task {
+            var operationError: String?
             do {
                 var lastCommand = ""
                 // 2. 严格按顺序执行命令，任一步失败立即停止。
-                for arguments in argumentsSequence {
-                    let result = try await gitService.run(
+                for (index, arguments) in argumentsSequence.enumerated() {
+                    let result = try await executeTrackedGitCommand(
                         arguments: arguments,
-                        at: URL(fileURLWithPath: repository.path)
+                        repository: repository
                     )
-                    guard result.exitCode == 0 else {
-                        throw GitLiteError.commandFailed(
-                            command: result.command,
-                            message: result.standardError.isEmpty
-                                ? "退出码 \(result.exitCode)"
-                                : result.standardError
-                        )
-                    }
                     lastCommand = result.command
+                    stepCompletion?(index, result)
                 }
                 // 3. 应用成功后的界面状态。
                 completion?()
                 successMessage = "\(lastCommand) 执行完成。"
-                // 4. 重新读取真实仓库状态并解除操作锁。
-                await refresh(repository: repository)
             } catch {
-                errorMessage = error.localizedDescription
+                operationError = error.localizedDescription
+            }
+            // 4. 无论全部成功还是部分失败，都重新读取真实仓库状态。
+            await refresh(repository: repository)
+            if let operationError {
+                errorMessage = operationError
             }
             isRunningCommand = false
+            commandTask = nil
         }
+    }
+
+    /// 执行一条 Git 命令并同步维护终端中的运行状态。
+    ///
+    /// - Parameters:
+    ///   - arguments: 不包含 Git 可执行文件本身的参数数组。
+    ///   - repository: 命令作用的仓库。
+    /// - Returns: Git 原始执行结果。
+    private func executeTrackedGitCommand(
+        arguments: [String],
+        repository: RepositorySummary
+    ) async throws -> GitCommandResult {
+        let entryID = beginTerminalCommand(
+            command: gitService.formattedCommand(arguments: arguments),
+            repository: repository
+        )
+        do {
+            let result = try await gitService.runStreaming(
+                arguments: arguments,
+                at: URL(fileURLWithPath: repository.path)
+            ) { [weak self] chunk in
+                Task { @MainActor [weak self] in
+                    self?.appendTerminalOutput(id: entryID, chunk: chunk)
+                }
+            }
+            completeTerminalCommand(id: entryID, result: result)
+            guard result.exitCode == 0 else {
+                let message = result.standardError.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                throw GitLiteError.commandFailed(
+                    command: result.command,
+                    message: message.isEmpty
+                        ? "退出码 \(result.exitCode)"
+                        : message
+                )
+            }
+            return result
+        } catch {
+            failTerminalCommandIfNeeded(id: entryID, error: error)
+            throw error
+        }
+    }
+
+    /// 在终端中插入一条正在执行的命令。
+    ///
+    /// - Parameters:
+    ///   - command: 已格式化的完整 Git 命令。
+    ///   - repository: 命令作用的仓库。
+    /// - Returns: 用于回填输出和退出码的记录标识。
+    private func beginTerminalCommand(
+        command: String,
+        repository: RepositorySummary
+    ) -> UUID {
+        // 1. 控制历史数量，避免长时间运行后无限占用内存。
+        if terminalEntries.count >= Self.terminalEntryLimit {
+            terminalEntries.removeFirst(
+                terminalEntries.count - Self.terminalEntryLimit + 1
+            )
+        }
+        // 2. 立即展示命令，让用户在执行完成前也能看到真实操作。
+        let entry = GitTerminalEntry(
+            id: UUID(),
+            repositoryName: repository.name,
+            command: command,
+            startedAt: Date(),
+            output: "",
+            exitCode: nil
+        )
+        terminalEntries.append(entry)
+        return entry.id
+    }
+
+    /// 用 Git 原始结果完成一条终端记录。
+    ///
+    /// - Parameters:
+    ///   - id: 正在执行的终端记录标识。
+    ///   - result: Git 标准输出、标准错误和退出码。
+    /// - Returns: 无返回值。
+    private func completeTerminalCommand(
+        id: UUID,
+        result: GitCommandResult
+    ) {
+        guard let index = terminalEntries.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        terminalEntries[index].output = result.displayOutput
+        terminalEntries[index].exitCode = result.exitCode
+    }
+
+    /// 将 Git 进程的实时输出追加到对应终端记录。
+    ///
+    /// - Parameters:
+    ///   - id: 正在执行的终端记录标识。
+    ///   - chunk: 本次收到的标准输出或标准错误文本。
+    /// - Returns: 无返回值；超过单条限制时保留最新内容。
+    private func appendTerminalOutput(
+        id: UUID,
+        chunk: String
+    ) {
+        guard !chunk.isEmpty,
+              let index = terminalEntries.firstIndex(where: { $0.id == id }),
+              terminalEntries[index].isRunning else {
+            return
+        }
+        terminalEntries[index].output.append(chunk)
+        let overflow = terminalEntries[index].output.count
+            - Self.terminalOutputCharacterLimit
+        if overflow > 0 {
+            terminalEntries[index].output.removeFirst(overflow)
+            terminalEntries[index].output =
+                "… 前部输出过长，已省略 …\n" + terminalEntries[index].output
+        }
+    }
+
+    /// 在命令尚未生成 Git 结果时记录调用异常。
+    ///
+    /// - Parameters:
+    ///   - id: 正在执行的终端记录标识。
+    ///   - error: Git 服务抛出的调用异常。
+    /// - Returns: 无返回值。
+    private func failTerminalCommandIfNeeded(id: UUID, error: Error) {
+        guard let index = terminalEntries.firstIndex(where: { $0.id == id }),
+              terminalEntries[index].isRunning else {
+            return
+        }
+        if !terminalEntries[index].output.isEmpty,
+           !terminalEntries[index].output.hasSuffix("\n") {
+            terminalEntries[index].output.append("\n")
+        }
+        terminalEntries[index].output.append(error.localizedDescription)
+        terminalEntries[index].exitCode = -1
     }
 }

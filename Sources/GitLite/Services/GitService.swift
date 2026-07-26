@@ -1,7 +1,14 @@
 import Foundation
+import Darwin
 
 /// 通过参数数组调用本机 Git，并将原始结果转换为界面模型。
 struct GitService: Sendable {
+    /// 命令输入解析时所处的引号状态。
+    private enum CommandQuote {
+        case single
+        case double
+    }
+
     /// 读取仓库概要。
     ///
     /// - Parameter repositoryURL: Git 仓库目录。
@@ -28,7 +35,7 @@ struct GitService: Sendable {
                 currentBranch = branchResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
-            // 3. 读取上游关系与领先/落后数量。
+            // 3. 读取上游关系、远程列表与领先/落后数量。
             let upstreamResult = Self.execute(
                 arguments: ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
                 in: repositoryURL
@@ -36,6 +43,17 @@ struct GitService: Sendable {
             let upstream = upstreamResult.exitCode == 0
                 ? upstreamResult.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
                 : nil
+            let remoteOutput = try Self.requireSuccess(
+                Self.execute(arguments: ["remote"], in: repositoryURL)
+            )
+            let remoteNames = remoteOutput
+                .split(whereSeparator: \.isNewline)
+                .map(String.init)
+                .sorted()
+            let hasCommits = Self.execute(
+                arguments: ["rev-parse", "--verify", "--quiet", "HEAD"],
+                in: repositoryURL
+            ).exitCode == 0
             let counts = try Self.readAheadBehind(
                 localReference: "HEAD",
                 upstream: upstream,
@@ -54,10 +72,12 @@ struct GitService: Sendable {
                 path: normalizedRoot.path,
                 currentBranch: currentBranch,
                 upstream: upstream,
+                remoteNames: remoteNames,
                 ahead: counts.ahead,
                 behind: counts.behind,
                 changedFiles: changedFiles,
-                isDetached: isDetached
+                isDetached: isDetached,
+                hasCommits: hasCommits
             )
         }.value
     }
@@ -147,23 +167,29 @@ struct GitService: Sendable {
         var branchIDs: Set<String> = []
         var localBranchNames: Set<String> = []
 
-        // 1. Git 分支没有独立 creator 字段，因此读取每个本地引用最早的 Reflog 身份。
+        // 1. 一次读取全部 Reflog，并用同一引用最早的记录识别创建身份。
+        let reflogResult = execute(
+            arguments: ["reflog", "show", "--all", "--format=%gD%x09%gE"],
+            in: repositoryURL
+        )
+        guard reflogResult.exitCode == 0 else {
+            return []
+        }
+        var creatorEmails: [String: String] = [:]
+        for line in reflogResult.standardOutput.split(whereSeparator: \.isNewline) {
+            let fields = String(line).components(separatedBy: "\t")
+            guard fields.count >= 2,
+                  let reference = fields[0].components(separatedBy: "@{").first,
+                  reference.hasPrefix("refs/heads/") else {
+                continue
+            }
+            creatorEmails[reference] = fields[1]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        }
         for branch in localBranches {
-            let result = execute(
-                arguments: [
-                    "reflog",
-                    "show",
-                    "--format=%gE",
-                    "refs/heads/\(branch.name)"
-                ],
-                in: repositoryURL
-            )
-            guard result.exitCode == 0,
-                  let creatorEmail = result.standardOutput
-                    .split(whereSeparator: \.isNewline)
-                    .last?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                  creatorEmail.lowercased() == normalizedEmail else {
+            let reference = "refs/heads/\(branch.name)"
+            guard creatorEmails[reference] == normalizedEmail else {
                 continue
             }
             branchIDs.insert(branch.id)
@@ -245,6 +271,70 @@ struct GitService: Sendable {
         }.value
     }
 
+    /// 执行可实时输出且可被任务取消的 Git 子命令。
+    ///
+    /// - Parameters:
+    ///   - arguments: 不含 `git` 本身的参数数组。
+    ///   - repositoryURL: Git 仓库目录。
+    ///   - outputHandler: 标准输出或错误输出有增量时执行的回调。
+    /// - Returns: 命令退出码以及完整标准输出和错误输出。
+    func runStreaming(
+        arguments: [String],
+        at repositoryURL: URL,
+        outputHandler: @escaping @Sendable (String) -> Void
+    ) async throws -> GitCommandResult {
+        guard !arguments.isEmpty else {
+            throw GitLiteError.invalidCommand("请输入 Git 子命令。")
+        }
+        let command = Self.formattedCommand(arguments: arguments)
+        let session = GitStreamingProcessSession(
+            arguments: arguments,
+            repositoryURL: repositoryURL,
+            command: command,
+            outputHandler: outputHandler
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                session.start(continuation: continuation)
+            }
+        } onCancel: {
+            session.cancel()
+        }
+    }
+
+    /// 将终端输入解析为不经过 Shell 的 Git 参数数组。
+    ///
+    /// - Parameter input: 可带 `git` 前缀、空格、引号和转义字符的用户输入。
+    /// - Returns: 不包含 Git 可执行文件本身的参数数组。
+    func parseCommandInput(_ input: String) throws -> [String] {
+        var tokens = try Self.tokenizeCommandInput(input)
+        if tokens.first == "$" {
+            tokens.removeFirst()
+        }
+        if tokens.first == "git" || tokens.first == "/usr/bin/git" {
+            tokens.removeFirst()
+        }
+        guard !tokens.isEmpty else {
+            throw GitLiteError.invalidCommand("请输入 Git 子命令。")
+        }
+        let repositoryOverrideOptions = ["-C", "--git-dir", "--work-tree", "--exec-path"]
+        guard !tokens.contains(where: { token in
+            repositoryOverrideOptions.contains(token)
+                || repositoryOverrideOptions.contains(where: { token.hasPrefix("\($0)=") })
+        }) else {
+            throw GitLiteError.invalidCommand("终端命令只能作用于当前仓库，不能覆盖仓库路径或 Git 执行路径。")
+        }
+        return tokens
+    }
+
+    /// 生成终端中展示的可读 Git 命令。
+    ///
+    /// - Parameter arguments: 不包含 Git 可执行文件本身的参数数组。
+    /// - Returns: 对空格和特殊字符完成引用的命令文本。
+    func formattedCommand(arguments: [String]) -> String {
+        Self.formattedCommand(arguments: arguments)
+    }
+
     /// 读取某个文件的 Diff。
     ///
     /// - Parameters:
@@ -276,21 +366,24 @@ struct GitService: Sendable {
     /// - Parameter repositoryURL: Git 仓库目录。
     /// - Returns: 本地分支列表。
     private static func readLocalBranches(repositoryURL: URL) throws -> [GitBranch] {
-        let format = "%(refname:short)%09%(HEAD)%09%(upstream:short)"
+        let format = [
+            "%(refname:short)",
+            "%(HEAD)",
+            "%(upstream:short)",
+            "%(upstream:track,nobracket)"
+        ].joined(separator: "%09")
         let output = try requireSuccess(
             execute(arguments: ["for-each-ref", "--sort=-committerdate", "--format=\(format)", "refs/heads"], in: repositoryURL)
         )
-        return try output
+        return output
             .split(whereSeparator: \.isNewline)
             .map { line in
                 let fields = String(line).components(separatedBy: "\t")
                 let name = fields.indices.contains(0) ? fields[0] : ""
                 let isCurrent = fields.indices.contains(1) && fields[1] == "*"
                 let upstream = fields.indices.contains(2) && !fields[2].isEmpty ? fields[2] : nil
-                let counts = try readAheadBehind(
-                    localReference: name,
-                    upstream: upstream,
-                    repositoryURL: repositoryURL
+                let counts = parseTrackingCounts(
+                    fields.indices.contains(3) ? fields[3] : ""
                 )
                 return GitBranch(
                     id: "local:\(name)",
@@ -302,6 +395,31 @@ struct GitService: Sendable {
                     behind: counts.behind
                 )
             }
+    }
+
+    /// 解析 `for-each-ref` 输出的上游领先和落后描述。
+    ///
+    /// - Parameter tracking: 例如 `ahead 2, behind 1` 的 Git 跟踪文本。
+    /// - Returns: 无法解析的缺失方向按零处理。
+    private static func parseTrackingCounts(
+        _ tracking: String
+    ) -> (ahead: Int, behind: Int) {
+        var ahead = 0
+        var behind = 0
+        for component in tracking.components(separatedBy: ",") {
+            let values = component
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: " ")
+            guard values.count >= 2, let count = Int(values[1]) else {
+                continue
+            }
+            if values[0] == "ahead" {
+                ahead = count
+            } else if values[0] == "behind" {
+                behind = count
+            }
+        }
+        return (ahead, behind)
     }
 
     /// 读取远程分支。
@@ -549,35 +667,177 @@ struct GitService: Sendable {
     /// - Returns: 完整命令结果；调用方决定是否把非零退出码视为错误。
     private static func execute(arguments: [String], in repositoryURL: URL) -> GitCommandResult {
         let process = Process()
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
+        let command = formattedCommand(arguments: arguments)
+        guard let outputFile = tmpfile() else {
+            return GitCommandResult(
+                command: command,
+                standardOutput: "",
+                standardError: String(cString: strerror(errno)),
+                exitCode: -1
+            )
+        }
+        guard let errorFile = tmpfile() else {
+            let message = String(cString: strerror(errno))
+            fclose(outputFile)
+            return GitCommandResult(
+                command: command,
+                standardOutput: "",
+                standardError: message,
+                exitCode: -1
+            )
+        }
+        defer {
+            fclose(outputFile)
+            fclose(errorFile)
+        }
+        let outputHandle = FileHandle(
+            fileDescriptor: fileno(outputFile),
+            closeOnDealloc: false
+        )
+        let errorHandle = FileHandle(
+            fileDescriptor: fileno(errorFile),
+            closeOnDealloc: false
+        )
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", repositoryURL.path] + arguments
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        process.standardOutput = outputHandle
+        process.standardError = errorHandle
         process.environment = ProcessInfo.processInfo.environment.merging(
-            ["LC_ALL": "en_US.UTF-8", "GIT_TERMINAL_PROMPT": "0"]
+            [
+                "LC_ALL": "en_US.UTF-8",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_EDITOR": "/usr/bin/false",
+                "GIT_SEQUENCE_EDITOR": "/usr/bin/false",
+                "GIT_MERGE_AUTOEDIT": "no"
+            ]
         ) { _, newValue in newValue }
 
         do {
+            // 1. 使用匿名临时文件承接双路输出，避免管道缓冲和并发线程互相等待。
             try process.run()
-            let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+
+            // 2. Git 退出后重置文件偏移，再读取完整标准输出和标准错误。
+            fflush(outputFile)
+            fflush(errorFile)
+            rewind(outputFile)
+            rewind(errorFile)
+            let output = outputHandle.readDataToEndOfFile()
+            let error = errorHandle.readDataToEndOfFile()
+
+            // 3. 生成不可变结果，临时文件在离开作用域时自动删除。
             return GitCommandResult(
-                command: "git \(arguments.joined(separator: " "))",
-                standardOutput: String(data: outputData, encoding: .utf8) ?? "",
-                standardError: String(data: errorData, encoding: .utf8) ?? "",
+                command: command,
+                standardOutput: String(decoding: output, as: UTF8.self),
+                standardError: String(decoding: error, as: UTF8.self),
                 exitCode: process.terminationStatus
             )
         } catch {
             return GitCommandResult(
-                command: "git \(arguments.joined(separator: " "))",
+                command: command,
                 standardOutput: "",
                 standardError: error.localizedDescription,
                 exitCode: -1
             )
         }
+    }
+
+    /// 按 Shell 常见的引号规则拆分命令，但不会执行变量、管道或重定向。
+    ///
+    /// - Parameter input: 用户输入的完整命令文本。
+    /// - Returns: 保留引号内空格的命令片段数组。
+    private static func tokenizeCommandInput(_ input: String) throws -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var quote: CommandQuote?
+        var isEscaping = false
+        var hasStartedToken = false
+
+        // 1. 逐字符识别普通文本、引号内容和反斜杠转义。
+        for character in input {
+            if isEscaping {
+                current.append(character)
+                hasStartedToken = true
+                isEscaping = false
+                continue
+            }
+            switch quote {
+            case .single:
+                if character == "'" {
+                    quote = nil
+                } else {
+                    current.append(character)
+                }
+            case .double:
+                if character == "\"" {
+                    quote = nil
+                } else if character == "\\" {
+                    isEscaping = true
+                } else {
+                    current.append(character)
+                }
+            case nil:
+                if character.isWhitespace {
+                    if hasStartedToken {
+                        tokens.append(current)
+                        current = ""
+                        hasStartedToken = false
+                    }
+                } else if character == "'" {
+                    quote = .single
+                    hasStartedToken = true
+                } else if character == "\"" {
+                    quote = .double
+                    hasStartedToken = true
+                } else if character == "\\" {
+                    isEscaping = true
+                    hasStartedToken = true
+                } else {
+                    current.append(character)
+                    hasStartedToken = true
+                }
+            }
+        }
+
+        // 2. 拒绝不完整输入，避免界面展示的命令与实际参数不一致。
+        guard quote == nil else {
+            throw GitLiteError.invalidCommand("引号没有闭合。")
+        }
+        guard !isEscaping else {
+            throw GitLiteError.invalidCommand("命令末尾不能是未完成的转义字符。")
+        }
+
+        // 3. 保存最后一个片段，包括显式输入的空字符串参数。
+        if hasStartedToken {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    /// 将参数格式化为便于复制阅读的 POSIX 命令片段。
+    ///
+    /// - Parameter arguments: 不包含 Git 可执行文件本身的参数数组。
+    /// - Returns: 带 `git` 前缀的完整展示命令。
+    private static func formattedCommand(arguments: [String]) -> String {
+        let argumentsText = arguments
+            .map(shellQuotedArgument)
+            .joined(separator: " ")
+        return argumentsText.isEmpty ? "git" : "git \(argumentsText)"
+    }
+
+    /// 为包含空格或特殊字符的单个参数添加安全引用。
+    ///
+    /// - Parameter argument: 原始 Git 参数。
+    /// - Returns: 可复制阅读且不会丢失参数边界的文本。
+    private static func shellQuotedArgument(_ argument: String) -> String {
+        let safeCharacters = CharacterSet.alphanumerics.union(
+            CharacterSet(charactersIn: "-_./:@%+=,")
+        )
+        if !argument.isEmpty,
+           argument.unicodeScalars.allSatisfy({ safeCharacters.contains($0) }) {
+            return argument
+        }
+        return "'\(argument.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
     /// 校验 Git 命令结果。
