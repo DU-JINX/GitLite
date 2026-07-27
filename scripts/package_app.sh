@@ -6,22 +6,45 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "${script_dir}/.."
 
-# 全局清理：无论成功失败都回收临时目录；若安装中途失败则恢复备份。
+# 可选安装必须由调用方显式启用；默认只生成 dist 产物。
+install_after_packaging=0
+if (( $# > 1 )); then
+  echo "用法：$0 [--install]" >&2
+  exit 2
+fi
+case "${1:-}" in
+  "")
+    ;;
+  --install)
+    install_after_packaging=1
+    ;;
+  *)
+    echo "未知参数：${1}" >&2
+    echo "用法：$0 [--install]" >&2
+    exit 2
+    ;;
+esac
+
+# 全局清理：无论成功失败都回收临时目录；安装未完全通过校验时恢复原版本。
 stage_root=""
 verify_dir=""
 install_stage_dir=""
 install_backup_dir=""
 installed_app_dir="/Applications/GitLite.app"
+install_backup_created=0
+install_new_app_placed=0
+install_committed=0
 cleanup() {
   [[ -n "${stage_root}" ]] && rm -rf "${stage_root}"
   [[ -n "${verify_dir}" ]] && rm -rf "${verify_dir}"
   [[ -n "${install_stage_dir}" ]] && rm -rf "${install_stage_dir}"
-  if [[ -n "${install_backup_dir}" && -d "${install_backup_dir}" ]]; then
-    if [[ ! -d "${installed_app_dir}" ]]; then
-      mv "${install_backup_dir}" "${installed_app_dir}" \
-        && echo "安装未完成，已恢复原版本到 ${installed_app_dir}。" >&2
-    else
-      rm -rf "${install_backup_dir}"
+  if (( install_after_packaging && !install_committed )); then
+    if (( install_new_app_placed )) && [[ -d "${installed_app_dir}" ]]; then
+      rm -rf "${installed_app_dir}"
+    fi
+    if (( install_backup_created )) && [[ -d "${install_backup_dir}" ]]; then
+      mv "${install_backup_dir}" "${installed_app_dir}"
+      echo "安装未完成，已恢复原版本到 ${installed_app_dir}。" >&2
     fi
   fi
 }
@@ -46,20 +69,6 @@ is_executable_running() {
 if is_executable_running "${app_executable_path}"; then
   echo "dist 中的 GitLite 正在运行，请先退出应用再重新打包：${app_executable_path}" >&2
   exit 1
-fi
-if is_executable_running "${installed_executable_path}"; then
-  echo "检测到已安装的 GitLite 正在运行，正在正常退出应用。"
-  osascript -e "tell application id \"${bundle_id}\" to quit"
-  for _ in {1..50}; do
-    if ! is_executable_running "${installed_executable_path}"; then
-      break
-    fi
-    sleep 0.1
-  done
-  if is_executable_running "${installed_executable_path}"; then
-    echo "GitLite 未能正常退出，请保存当前输入后手动退出应用。" >&2
-    exit 1
-  fi
 fi
 mkdir -p "${macos_dir}" "${resources_dir}" dist
 
@@ -102,30 +111,54 @@ if ! codesign --verify --deep --strict --verbose=2 "${dist_app_dir}"; then
   echo "警告：FileProvider 再次写入本地 App 扩展属性；分发 ZIP 已通过严格签名校验。" >&2
 fi
 
-# 9. 原子更新“应用程序”目录并注册到 Launch Services，确保应用搜索打开最新版。
-install_stage_dir="/Applications/.GitLite.installing.$$.app"
-install_backup_dir="/Applications/.GitLite.backup.$$.app"
-rm -rf "${install_stage_dir}" "${install_backup_dir}"
-/usr/bin/ditto --norsrc "${app_dir}" "${install_stage_dir}"
-xattr -cr "${install_stage_dir}"
-codesign --force --deep --sign - "${install_stage_dir}"
-codesign --verify --deep --strict --verbose=2 "${install_stage_dir}"
-if [[ -d "${installed_app_dir}" ]]; then
-  mv "${installed_app_dir}" "${install_backup_dir}"
-fi
-if mv "${install_stage_dir}" "${installed_app_dir}"; then
+# 9. 仅在显式传入 --install 时原子更新“应用程序”目录。
+if (( install_after_packaging )); then
+  if is_executable_running "${installed_executable_path}"; then
+    echo "检测到已安装的 GitLite 正在运行，正在正常退出应用。"
+    osascript -e "tell application id \"${bundle_id}\" to quit"
+    for _ in {1..50}; do
+      if ! is_executable_running "${installed_executable_path}"; then
+        break
+      fi
+      sleep 0.1
+    done
+    if is_executable_running "${installed_executable_path}"; then
+      echo "GitLite 未能正常退出，请保存当前输入后手动退出应用。" >&2
+      exit 1
+    fi
+  fi
+  install_stage_dir="/Applications/.GitLite.installing.$$.app"
+  install_backup_dir="/Applications/.GitLite.backup.$$.app"
+  rm -rf "${install_stage_dir}" "${install_backup_dir}"
+  /usr/bin/ditto --norsrc "${app_dir}" "${install_stage_dir}"
+  xattr -cr "${install_stage_dir}"
+  codesign --force --deep --sign - "${install_stage_dir}"
+  codesign --verify --deep --strict --verbose=2 "${install_stage_dir}"
+  if [[ -d "${installed_app_dir}" ]]; then
+    mv "${installed_app_dir}" "${install_backup_dir}"
+    install_backup_created=1
+  fi
+  if mv "${install_stage_dir}" "${installed_app_dir}"; then
+    install_new_app_placed=1
+  else
+    echo "无法更新 ${installed_app_dir}，正在恢复原版本。" >&2
+    exit 1
+  fi
   install_stage_dir=""
-  rm -rf "${install_backup_dir}"
+  touch "${installed_app_dir}"
+  codesign --verify --deep --strict --verbose=2 "${installed_app_dir}"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "${installed_app_dir}"
+  if (( install_backup_created )); then
+    rm -rf "${install_backup_dir}"
+    install_backup_created=0
+  fi
   install_backup_dir=""
-else
-  echo "无法更新 ${installed_app_dir}，正在恢复原版本。" >&2
-  exit 1
+  install_committed=1
 fi
-touch "${installed_app_dir}"
-codesign --verify --deep --strict --verbose=2 "${installed_app_dir}"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "${installed_app_dir}"
 
 echo "${dist_app_dir}"
 echo "${archive_path}"
-echo "${installed_app_dir}"
+if (( install_after_packaging )); then
+  echo "${installed_app_dir}"
+fi

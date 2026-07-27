@@ -300,6 +300,45 @@ struct GitService: Sendable {
         }
     }
 
+    /// 执行只保留开头有限输出的 Git 子命令。
+    ///
+    /// 进程输出会被持续排空，超过限制的部分直接丢弃，因此不会因为完整
+    /// Diff 等超大结果耗尽内存或阻塞管道。
+    ///
+    /// - Parameters:
+    ///   - arguments: 不含 `git` 本身的参数数组。
+    ///   - repositoryURL: Git 仓库目录。
+    ///   - maximumOutputBytes: 标准输出和标准错误各自最多保留的字节数。
+    /// - Returns: 命令退出码以及有界的标准输出和错误输出。
+    func runLimitedOutput(
+        arguments: [String],
+        at repositoryURL: URL,
+        maximumOutputBytes: Int
+    ) async throws -> GitCommandResult {
+        guard !arguments.isEmpty else {
+            throw GitLiteError.invalidCommand("请输入 Git 子命令。")
+        }
+        guard maximumOutputBytes > 0 else {
+            throw GitLiteError.invalidCommand("输出限制必须大于零。")
+        }
+        let command = Self.formattedCommand(arguments: arguments)
+        let session = GitStreamingProcessSession(
+            arguments: arguments,
+            repositoryURL: repositoryURL,
+            command: command,
+            outputHandler: { _ in },
+            maximumCapturedBytes: maximumOutputBytes,
+            keepsLatestCapturedOutput: false
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                session.start(continuation: continuation)
+            }
+        } onCancel: {
+            session.cancel()
+        }
+    }
+
     /// 将终端输入解析为不经过 Shell 的 Git 参数数组。
     ///
     /// - Parameter input: 可带 `git` 前缀、空格、引号和转义字符的用户输入。
@@ -333,13 +372,16 @@ struct GitService: Sendable {
         Self.formattedCommand(arguments: arguments)
     }
 
+    /// 界面中单个 Diff 最多保留的输出字节数。
+    private static let maximumDisplayedDiffBytes = 2_000_000
+
     /// 读取某个文件的 Diff。
     ///
     /// - Parameters:
     ///   - change: 工作区文件变更。
     ///   - scope: 需要查看暂存区还是工作区部分。
     ///   - repositoryURL: Git 仓库目录。
-    /// - Returns: 未着色的统一 Diff 文本。
+    /// - Returns: 未着色且有界的统一 Diff 文本。
     func readDiff(
         for change: WorkingTreeChange,
         scope: ChangeDiffScope,
@@ -349,13 +391,14 @@ struct GitService: Sendable {
             return "忽略文件不进入普通 Git Diff。"
         }
         if change.isUntracked {
-            // 用 --no-index 生成未跟踪文件的完整新增 Diff；有差异时退出码为 1，属于正常情况。
-            let result = await Self.execute(
+            // 用 --no-index 生成未跟踪文件的新增 Diff；有差异时退出码为 1，属于正常情况。
+            let result = try await runLimitedOutput(
                 arguments: [
                     "diff", "--no-index", "--no-ext-diff", "--no-color",
                     "--", "/dev/null", change.path
                 ],
-                in: repositoryURL
+                at: repositoryURL,
+                maximumOutputBytes: Self.maximumDisplayedDiffBytes
             )
             if result.exitCode == 0 || result.exitCode == 1 {
                 return result.standardOutput
@@ -365,7 +408,13 @@ struct GitService: Sendable {
         let arguments = scope == .staged
             ? ["diff", "--cached", "--no-ext-diff", "--no-color", "--", change.path]
             : ["diff", "--no-ext-diff", "--no-color", "--", change.path]
-        return try Self.requireSuccess(await Self.execute(arguments: arguments, in: repositoryURL))
+        return try Self.requireSuccess(
+            try await runLimitedOutput(
+                arguments: arguments,
+                at: repositoryURL,
+                maximumOutputBytes: Self.maximumDisplayedDiffBytes
+            )
+        )
     }
 
     /// 读取本地分支与其上游状态。

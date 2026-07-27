@@ -138,6 +138,8 @@ final class AppViewModel: ObservableObject {
     private var externalRefreshTask: Task<Void, Never>?
     private var repositoryWatcher: RepositoryFileWatcher?
     private var ignoreRepositoryEventsUntil = Date.distantPast
+    private var pendingRepositoryFileEventID: String?
+    private var repositoryEventRetryTask: Task<Void, Never>?
     private var refreshGeneration = 0
     private var logLoadGeneration = 0
     private var detailsLoadGeneration = 0
@@ -450,6 +452,9 @@ final class AppViewModel: ObservableObject {
         }
         repositoryWatcher?.stop()
         repositoryWatcher = nil
+        pendingRepositoryFileEventID = nil
+        repositoryEventRetryTask?.cancel()
+        repositoryEventRetryTask = nil
         errorMessage = nil
         successMessage = nil
         let previousSelection = defaults.string(forKey: Keys.selectedRepositoryPath)
@@ -877,6 +882,9 @@ final class AppViewModel: ObservableObject {
             return
         }
         externalRefreshTask?.cancel()
+        repositoryEventRetryTask?.cancel()
+        repositoryEventRetryTask = nil
+        pendingRepositoryFileEventID = nil
         externalRefreshTask = Task {
             await refresh(repository: repository)
         }
@@ -1115,7 +1123,7 @@ final class AppViewModel: ObservableObject {
         Task {
             do {
                 // 2. 使用 Git 生成分支提交与当前索引、工作树的完整差异。
-                let result = try await gitService.run(
+                let result = try await gitService.runLimitedOutput(
                     arguments: [
                         "diff",
                         "--no-ext-diff",
@@ -1123,7 +1131,8 @@ final class AppViewModel: ObservableObject {
                         branch.name,
                         "--"
                     ],
-                    at: URL(fileURLWithPath: repository.path)
+                    at: URL(fileURLWithPath: repository.path),
+                    maximumOutputBytes: 2_000_000
                 )
                 guard result.exitCode == 0 else {
                     throw GitLiteError.commandFailed(
@@ -1136,15 +1145,9 @@ final class AppViewModel: ObservableObject {
                 guard selectedRepositoryID == repository.id else {
                     return
                 }
-                // 3. 仅展示 Git 的真实输出；空输出明确表示没有差异。
-                //    整仓 Diff 在大仓库上可达数百 MB，超过展示上限时截断，
-                //    避免结果窗口把内存耗尽。
-                var content = result.standardOutput
-                let displayLimit = 2_000_000
-                if content.utf8.count > displayLimit {
-                    content = String(content.prefix(displayLimit))
-                        + "\n… Diff 过长，仅展示前 2 MB。完整差异请使用终端查看。"
-                }
+                // 3. 仅展示 Git 的真实有界输出；服务层在进程运行期间持续排空管道，
+                //    超过 2 MB 的部分不会进入内存。
+                let content = result.standardOutput
                 branchComparison = GitBranchComparison(
                     id: comparisonID,
                     title: title,
@@ -1401,7 +1404,7 @@ final class AppViewModel: ObservableObject {
         }
         let arguments = repository.hasCommits
             ? ["restore", "--staged", "--"] + paths
-            : ["rm", "--cached", "--"] + paths
+            : ["reset", "--"] + paths
         runAndRefresh(arguments: arguments)
     }
 
@@ -1568,6 +1571,9 @@ final class AppViewModel: ObservableObject {
         detailsTask?.cancel()
         diffTask?.cancel()
         externalRefreshTask?.cancel()
+        repositoryEventRetryTask?.cancel()
+        repositoryEventRetryTask = nil
+        pendingRepositoryFileEventID = nil
 
         // 4. 取消只负责界面提示的延迟任务。
         errorNoticeDismissalTask?.cancel()
@@ -2073,6 +2079,9 @@ final class AppViewModel: ObservableObject {
         guard !isTerminated else {
             return
         }
+        pendingRepositoryFileEventID = nil
+        repositoryEventRetryTask?.cancel()
+        repositoryEventRetryTask = nil
         repositoryWatcher?.stop()
         let repositoryID = repository.id
         let watcher = RepositoryFileWatcher(
@@ -2089,20 +2098,62 @@ final class AppViewModel: ObservableObject {
     /// 合并外部文件事件并刷新仍处于选中状态的仓库。
     ///
     /// - Parameter repositoryID: 产生文件事件时所监听的仓库标识。
-    /// - Returns: 无返回值；应用自身刷新和 Git 命令产生的事件会被抑制。
+    /// - Returns: 无返回值；繁忙或抑制窗口内的事件会延后合并交付。
     private func handleRepositoryFileEvent(repositoryID: String) {
-        guard Date() >= ignoreRepositoryEventsUntil,
+        guard !isTerminated,
               repositoryID == selectedRepositoryID,
-              let repository = selectedRepository,
+              let repository = selectedRepository else {
+            return
+        }
+        guard Date() >= ignoreRepositoryEventsUntil,
               !isRunningCommand,
               !isScanning,
               !isLoadingDetails,
               !isLoadingLog else {
+            // 加载或抑制期间的事件不能直接丢弃；保留最后一个仓库标识，
+            // 等当前操作结束或抑制窗口到期后补刷真实状态。
+            pendingRepositoryFileEventID = repositoryID
+            schedulePendingRepositoryFileEventRetry()
             return
         }
+        pendingRepositoryFileEventID = nil
+        repositoryEventRetryTask?.cancel()
+        repositoryEventRetryTask = nil
         externalRefreshTask?.cancel()
         externalRefreshTask = Task {
             await refresh(repository: repository)
+        }
+    }
+
+    /// 安排一次延迟重试，交付加载期间暂存的仓库文件事件。
+    ///
+    /// - Returns: 无返回值；同一时刻只保留一个重试任务。
+    private func schedulePendingRepositoryFileEventRetry() {
+        guard repositoryEventRetryTask == nil,
+              pendingRepositoryFileEventID != nil,
+              !isTerminated else {
+            return
+        }
+        let delaySeconds = max(
+            0.55,
+            ignoreRepositoryEventsUntil.timeIntervalSinceNow
+        )
+        repositoryEventRetryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(delaySeconds * 1_000_000_000)
+                )
+            } catch {
+                return
+            }
+            guard let self else {
+                return
+            }
+            self.repositoryEventRetryTask = nil
+            guard let repositoryID = self.pendingRepositoryFileEventID else {
+                return
+            }
+            self.handleRepositoryFileEvent(repositoryID: repositoryID)
         }
     }
 
@@ -2134,9 +2185,9 @@ final class AppViewModel: ObservableObject {
                     arguments: arguments,
                     repository: repository
                 )
-                completion?()
-                // 用户可能已切换仓库，提示只在命令所属仓库仍被选中时展示。
+                // 用户可能已切换仓库，成功回调与提示都只能修改命令所属仓库的界面。
                 if selectedRepositoryID == repository.id {
+                    completion?()
                     successMessage = "\(result.command) 执行完成。"
                 }
             } catch {
@@ -2206,11 +2257,13 @@ final class AppViewModel: ObservableObject {
                         repository: repository
                     )
                     lastCommand = result.command
-                    stepCompletion?(index, result)
+                    if selectedRepositoryID == repository.id {
+                        stepCompletion?(index, result)
+                    }
                 }
                 // 3. 应用成功后的界面状态；用户已切换仓库时不再展示提示。
-                completion?()
                 if selectedRepositoryID == repository.id {
+                    completion?()
                     successMessage = "\(lastCommand) 执行完成。"
                 }
             } catch {

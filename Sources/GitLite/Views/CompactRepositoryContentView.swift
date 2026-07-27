@@ -832,7 +832,11 @@ private struct CompactChangesScreen: View {
             }
         }
         .alert(
-            "回滚文件修改？",
+            discardCandidate.map {
+                $0.isIgnored || $0.isUntracked
+                    ? "永久删除未受版本管理的内容？"
+                    : "回滚文件修改？"
+            } ?? "回滚文件修改？",
             isPresented: Binding(
                 get: { discardCandidate != nil },
                 set: { if !$0 { discardCandidate = nil } }
@@ -842,14 +846,19 @@ private struct CompactChangesScreen: View {
             Button("取消", role: .cancel) {
                 discardCandidate = nil
             }
-            Button("回滚", role: .destructive) {
+            Button(
+                change.isIgnored || change.isUntracked ? "永久删除" : "回滚",
+                role: .destructive
+            ) {
                 model.discard(change)
                 discardCandidate = nil
             }
         } message: { change in
             Text(
-                change.isUntracked
-                    ? "未跟踪文件 \(change.path) 将被删除，此操作无法由 Git 恢复。"
+                change.isIgnored
+                    ? "忽略项 \(change.path) 将被永久删除；如果它是目录，其中的全部内容也会一并删除。此操作无法由 Git 恢复。"
+                    : change.isUntracked
+                    ? "未跟踪项 \(change.path) 将被永久删除；如果它是目录，其中的全部内容也会一并删除。此操作无法由 Git 恢复。"
                     : "\(change.path) 的工作区修改将被还原。"
             )
         }

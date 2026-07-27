@@ -21,4 +21,9 @@ swift build -c release
 ```
 
 可直接运行的应用位于 `dist/GitLite.app`，适合复制和分享的压缩包位于
-`dist/GitLite-macOS-arm64.zip`。
+`dist/GitLite-macOS-<架构>.zip`。默认打包不会退出或覆盖已安装应用；需要明确
+替换 `/Applications/GitLite.app` 时使用：
+
+```bash
+./scripts/package_app.sh --install
+```

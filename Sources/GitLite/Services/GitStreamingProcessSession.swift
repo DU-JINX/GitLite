@@ -3,6 +3,18 @@ import Darwin
 
 /// 管理一条可实时读取且可取消的 Git 子进程。
 final class GitStreamingProcessSession: @unchecked Sendable {
+    /// 用 PID 与启动时间共同标识进程，避免 PID 被复用后误杀无关进程。
+    private struct ProcessIdentity: Sendable {
+        let processID: Int32
+        let startSignature: String
+    }
+
+    /// 表示一次系统进程快照中的父子关系。
+    private struct ProcessSnapshotEntry: Sendable {
+        let identity: ProcessIdentity
+        let parentProcessID: Int32
+    }
+
     private let process = Process()
     private let outputPipe = Pipe()
     private let errorPipe = Pipe()
@@ -19,7 +31,8 @@ final class GitStreamingProcessSession: @unchecked Sendable {
     private var isCancellationRequested = false
     private var didTimeOut = false
     private var timeoutWorkItem: DispatchWorkItem?
-    private let maximumCapturedBytes = 2_000_000
+    private let maximumCapturedBytes: Int
+    private let keepsLatestCapturedOutput: Bool
     private let maximumExecutionSeconds: TimeInterval = 120
     private let terminationQueue = DispatchQueue(
         label: "cn.gitlite.streaming-termination",
@@ -33,15 +46,21 @@ final class GitStreamingProcessSession: @unchecked Sendable {
     ///   - repositoryURL: Git 仓库目录。
     ///   - command: 用于终端与错误提示的格式化命令。
     ///   - outputHandler: 收到标准输出或错误输出增量时执行的回调。
+    ///   - maximumCapturedBytes: 每个输出通道最多保留的字节数。
+    ///   - keepsLatestCapturedOutput: 超限时是否保留最新内容；否则保留开头内容。
     /// - Returns: 已配置但尚未启动的进程会话。
     init(
         arguments: [String],
         repositoryURL: URL,
         command: String,
-        outputHandler: @escaping @Sendable (String) -> Void
+        outputHandler: @escaping @Sendable (String) -> Void,
+        maximumCapturedBytes: Int = 2_000_000,
+        keepsLatestCapturedOutput: Bool = true
     ) {
         self.command = command
         self.outputHandler = outputHandler
+        self.maximumCapturedBytes = max(1, maximumCapturedBytes)
+        self.keepsLatestCapturedOutput = keepsLatestCapturedOutput
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", repositoryURL.path] + arguments
         process.standardInput = FileHandle.nullDevice
@@ -170,26 +189,54 @@ final class GitStreamingProcessSession: @unchecked Sendable {
         let processID = shouldTerminate ? process.processIdentifier : 0
         stateLock.unlock()
         if shouldTerminate {
-            let descendantIDs = descendantProcessIDs(parentPID: processID)
-            for descendantID in descendantIDs.reversed() {
-                Darwin.kill(descendantID, SIGTERM)
+            let descendants = descendantProcessIdentities(parentPID: processID)
+            for descendant in descendants.reversed() {
+                Darwin.kill(descendant.processID, SIGTERM)
             }
             process.terminate()
             forceTerminateIfNeeded(
-                processIDs: descendantIDs + [processID]
+                descendants: descendants,
+                mainProcessID: processID
             )
         }
     }
 
-    /// 读取指定进程当前的全部后代进程标识。
+    /// 读取指定进程当前的全部后代进程身份。
     ///
     /// - Parameter parentPID: Git 主进程标识。
-    /// - Returns: 从直接子进程向更深层后代排列的进程标识。
-    private func descendantProcessIDs(parentPID: Int32) -> [Int32] {
+    /// - Returns: 从直接子进程向更深层后代排列的进程身份。
+    private func descendantProcessIdentities(
+        parentPID: Int32
+    ) -> [ProcessIdentity] {
+        let snapshot = readProcessSnapshot()
+        var childrenByParent: [Int32: [ProcessIdentity]] = [:]
+        for entry in snapshot {
+            childrenByParent[entry.parentProcessID, default: []].append(
+                entry.identity
+            )
+        }
+        var descendants: [ProcessIdentity] = []
+        var pending = childrenByParent[parentPID] ?? []
+        var pendingIndex = 0
+        while pendingIndex < pending.count {
+            let identity = pending[pendingIndex]
+            pendingIndex += 1
+            descendants.append(identity)
+            pending.append(
+                contentsOf: childrenByParent[identity.processID] ?? []
+            )
+        }
+        return descendants
+    }
+
+    /// 读取系统当前进程的 PID、父 PID 与启动时间快照。
+    ///
+    /// - Returns: 可用于追踪进程重挂载并识别 PID 复用的快照；读取失败返回空。
+    private func readProcessSnapshot() -> [ProcessSnapshotEntry] {
         let psProcess = Process()
         let outputPipe = Pipe()
         psProcess.executableURL = URL(fileURLWithPath: "/bin/ps")
-        psProcess.arguments = ["-axo", "pid=,ppid="]
+        psProcess.arguments = ["-axo", "pid=,ppid=,lstart="]
         psProcess.standardOutput = outputPipe
         psProcess.standardError = FileHandle.nullDevice
         do {
@@ -199,25 +246,27 @@ final class GitStreamingProcessSession: @unchecked Sendable {
             guard psProcess.terminationStatus == 0 else {
                 return []
             }
-            var childrenByParent: [Int32: [Int32]] = [:]
-            for line in String(decoding: output, as: UTF8.self)
-                .split(whereSeparator: \.isNewline) {
-                let values = line.split(whereSeparator: \.isWhitespace)
-                guard values.count >= 2,
-                      let processID = Int32(values[0]),
-                      let parentID = Int32(values[1]) else {
-                    continue
+            return String(decoding: output, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .compactMap { line -> ProcessSnapshotEntry? in
+                    let values = line.split(whereSeparator: \.isWhitespace)
+                    guard values.count >= 7,
+                          let processID = Int32(values[0]),
+                          let parentID = Int32(values[1]) else {
+                        return nil
+                    }
+                    let startSignature = values
+                        .dropFirst(2)
+                        .map(String.init)
+                        .joined(separator: " ")
+                    return ProcessSnapshotEntry(
+                        identity: ProcessIdentity(
+                            processID: processID,
+                            startSignature: startSignature
+                        ),
+                        parentProcessID: parentID
+                    )
                 }
-                childrenByParent[parentID, default: []].append(processID)
-            }
-            var descendants: [Int32] = []
-            var pending = childrenByParent[parentPID] ?? []
-            while let processID = pending.first {
-                pending.removeFirst()
-                descendants.append(processID)
-                pending.append(contentsOf: childrenByParent[processID] ?? [])
-            }
-            return descendants
         } catch {
             return []
         }
@@ -225,34 +274,35 @@ final class GitStreamingProcessSession: @unchecked Sendable {
 
     /// 在温和终止无效时强制清理本次 Git 命令的残留进程。
     ///
-    /// - Parameter processIDs: Git 主进程及启动时解析到的全部后代标识。
-    /// - Returns: 无返回值；仅处理半秒后仍存在的同一批进程。
-    private func forceTerminateIfNeeded(processIDs: [Int32]) {
+    /// - Parameters:
+    ///   - descendants: 发送 SIGTERM 前捕获的全部后代进程身份。
+    ///   - mainProcessID: Git 主进程标识。
+    /// - Returns: 无返回值；仅处理半秒后仍为同一启动实例的进程。
+    private func forceTerminateIfNeeded(
+        descendants: [ProcessIdentity],
+        mainProcessID: Int32
+    ) {
         DispatchQueue.global(qos: .utility).asyncAfter(
             deadline: .now() + 0.5
-        ) { [weak self] in
-            guard let self else {
-                return
-            }
-            // 半秒后重新快照后代进程，降低 PID 复用误杀无关进程的概率：
-            // 只有仍然存活且仍在原后代集合中的进程才会被强制终止。
-            let survivingDescendants = Set(
-                self.descendantProcessIDs(
-                    parentPID: processIDs.last ?? 0
-                )
-            )
-            for processID in processIDs {
-                let isMainProcess = processID == processIDs.last
-                if isMainProcess {
-                    // Foundation 可能已回收主进程并复用其 PID，
-                    // 必须以 Process 自身状态为准，不能用 kill(0) 探测。
-                    if self.process.isRunning {
-                        Darwin.kill(processID, SIGKILL)
-                    }
-                } else if survivingDescendants.contains(processID),
-                          Darwin.kill(processID, 0) == 0 {
-                    Darwin.kill(processID, SIGKILL)
+        ) { [self] in
+            // 后代可能已因主进程退出而被重新挂载，不能再依赖原父 PID。
+            // 用启动前捕获的 PID + 启动时间核对当前全量快照，既能找到孤儿
+            // 进程，也能避免 PID 已被复用时误杀无关进程。
+            let currentIdentities = Dictionary(
+                uniqueKeysWithValues: self.readProcessSnapshot().map {
+                    ($0.identity.processID, $0.identity.startSignature)
                 }
+            )
+            for descendant in descendants {
+                if currentIdentities[descendant.processID]
+                    == descendant.startSignature {
+                    Darwin.kill(descendant.processID, SIGKILL)
+                }
+            }
+            // Foundation 可能已回收主进程并复用其 PID，主进程必须以
+            // Process 自身状态为准，不能仅依赖系统快照。
+            if self.process.isRunning {
+                Darwin.kill(mainProcessID, SIGKILL)
             }
         }
     }
@@ -353,6 +403,20 @@ final class GitStreamingProcessSession: @unchecked Sendable {
         _ data: Data,
         to destination: inout Data
     ) {
+        if !keepsLatestCapturedOutput {
+            let remainingBytes = maximumCapturedBytes - destination.count
+            guard remainingBytes > 0 else {
+                isOutputTruncated = true
+                return
+            }
+            if data.count > remainingBytes {
+                destination.append(contentsOf: data.prefix(remainingBytes))
+                isOutputTruncated = true
+            } else {
+                destination.append(data)
+            }
+            return
+        }
         destination.append(data)
         // 留出裁剪余量：超限后不必每个数据块都整体搬移 2 MB 缓冲，
         // 只在累积超出余量时一次性裁回上限。
@@ -413,8 +477,17 @@ final class GitStreamingProcessSession: @unchecked Sendable {
                 throwing: GitLiteError.commandCancelled(command)
             )
         } else {
+            let retainedOutputDescription = keepsLatestCapturedOutput ? "最后" : "前"
+            let capturedLimitDescription: String
+            if maximumCapturedBytes >= 1_000_000 {
+                capturedLimitDescription = "\(maximumCapturedBytes / 1_000_000) MB"
+            } else if maximumCapturedBytes >= 1_000 {
+                capturedLimitDescription = "\(maximumCapturedBytes / 1_000) KB"
+            } else {
+                capturedLimitDescription = "\(maximumCapturedBytes) B"
+            }
             let truncationNotice = truncated
-                ? "[输出过长，仅保留最后 \(maximumCapturedBytes / 1_000_000) MB]\n"
+                ? "[输出过长，仅保留\(retainedOutputDescription) \(capturedLimitDescription)]\n"
                 : ""
             continuation?.resume(
                 returning: GitCommandResult(
