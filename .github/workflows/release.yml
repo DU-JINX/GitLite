@@ -69,9 +69,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
-            --repo "${GITHUB_REPOSITORY}" \
-            --verify-tag \
-            --title "GitLite ${GITHUB_REF_NAME}" \
-            --notes "新增原生 Windows 客户端，并提供 macOS 通用版与 Windows x64 自包含发布包。" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "GitLite ${GITHUB_REF_NAME}" \
+              --notes "新增原生 Windows 客户端，并提供 macOS 通用版与 Windows x64 自包含发布包。"
+            gh release upload "${GITHUB_REF_NAME}" dist/*.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "GitLite ${GITHUB_REF_NAME}" \
+              --notes "新增原生 Windows 客户端，并提供 macOS 通用版与 Windows x64 自包含发布包。"
+          fi
