@@ -1,6 +1,6 @@
 # GitLite
 
-GitLite 是一款独立的 IDEA 风格 macOS 原生 Git 工作台。
+GitLite 是一款独立的 IDEA 风格原生桌面 Git 工作台，支持 macOS 与 Windows。
 
 它的设计初衷，是把 IntelliJ IDEA 中成熟、高效的 Git 工作流从 IDE 中独立出来，
 让分支管理、提交历史、工作区变更和常用 Git 操作不再依赖特定开发环境。选择一个
@@ -10,10 +10,21 @@ GitLite 是一款独立的 IDEA 风格 macOS 原生 Git 工作台。
 Git 命令，底部终端则作为完整能力的补充，让可视化操作和命令行始终使用同一份
 仓库状态。
 
-GitLite 使用 SwiftUI、AppKit 和 Swift Concurrency 构建，直接调用系统
-`/usr/bin/git`，不依赖 WebView、Node.js 或第三方运行时。
+macOS 版使用 SwiftUI、AppKit 和 Swift Concurrency 构建；Windows 版使用
+.NET 8 与 WPF 构建。两个版本都直接调用系统 Git，不依赖 WebView 或 Node.js。
 
-项目当前版本为 `0.1.0`，最低支持 macOS 14。
+项目当前版本为 `0.2.0`，最低支持 macOS 14 或 Windows 10。
+
+## 平台版本
+
+| 平台 | 技术栈 | 发布包 | 状态 |
+| --- | --- | --- | --- |
+| macOS | SwiftUI + AppKit | `GitLite-macOS-universal.zip` | 完整版，兼容 Intel 与 Apple Silicon |
+| Windows | .NET 8 + WPF | `GitLite-Windows-x64.zip` | 原生版，发布包自带 .NET 运行时 |
+
+Windows 0.2.0 首版提供工作区扫描、仓库切换、状态与 Diff、Stage/Unstage、提交、
+本地分支切换、Fetch/Pull/Push、提交历史和受仓库边界保护的 Git 终端。macOS 版
+继续提供下文列出的完整高级工作流。
 
 ## 设计目标
 
@@ -85,6 +96,8 @@ GitLite 使用 SwiftUI、AppKit 和 Swift Concurrency 构建，直接调用系�
 
 ## 环境要求
 
+### macOS
+
 - macOS 14.0 或更高版本
 - Xcode 15.3 或兼容 Swift 5.10 的 Command Line Tools
 - 系统 Git
@@ -99,7 +112,18 @@ git --version
 GitLite 不提供交互式凭据输入。Fetch、Pull 和 Push 使用当前系统 Git 配置，
 请提前配置 SSH Key、Keychain Credential Helper 或其他非交互式认证方式。
 
+### Windows
+
+- Windows 10 1809 或更高版本（64 位）
+- Git for Windows
+- 从源码构建时需要 .NET 8 SDK；Release 压缩包无需单独安装 .NET
+
+Windows 版同样使用现有 Git Credential Manager 或 SSH 配置，不会弹出自定义
+凭据输入框。
+
 ## 本地运行
+
+macOS：
 
 在仓库根目录执行：
 
@@ -110,7 +134,15 @@ swift run GitLite
 首次启动后点击“选择工作区”，选择包含一个或多个 Git 仓库的目录。GitLite
 会记住该目录，下次启动时自动恢复。
 
+Windows：
+
+```powershell
+dotnet run --project Windows/GitLite.Windows/GitLite.Windows.csproj
+```
+
 ## 构建
+
+macOS 调试与 Release 构建：
 
 调试构建：
 
@@ -127,7 +159,15 @@ swift build -c release
 编译后的命令行构建产物位于 `.build/release/GitLite`。如果需要标准 macOS
 App Bundle，请使用项目自带的打包脚本。
 
+Windows Release 构建：
+
+```powershell
+dotnet build Windows/GitLite.Windows/GitLite.Windows.csproj --configuration Release
+```
+
 ## 打包与安装
+
+### macOS
 
 只生成分发产物，不影响已经安装或正在运行的 GitLite：
 
@@ -154,9 +194,26 @@ open /Applications/GitLite.app
 保护的替换；默认打包不会退出或覆盖应用。当前脚本使用本地临时签名，不包含
 Apple Developer ID 签名或公证流程。
 
+CI 发布时会设置 `GITLITE_UNIVERSAL=1`，生成同时包含 `arm64` 和 `x86_64`
+架构的 macOS 通用应用。
+
+### Windows
+
+```powershell
+./scripts/package_windows.ps1
+```
+
+输出 `dist/GitLite-Windows-x64.zip`。压缩包中的 `GitLite.exe` 是自包含单文件
+程序，不要求目标电脑预装 .NET；仍需安装 Git for Windows。脚本会在打包后
+解压检查 `GitLite.exe`，避免上传不完整产物。
+
+推送 `v*` 标签会触发 `.github/workflows/release.yml`，分别在 GitHub macOS 与
+Windows Runner 上构建、校验并把两个 ZIP 附加到同一个 GitHub Release。
+
 ## 安全边界
 
-- 所有 Git 操作都通过参数数组调用 `/usr/bin/git`，不会把输入交给 Shell
+- 所有 Git 操作都通过参数数组调用 macOS `/usr/bin/git` 或 Windows `git.exe`，
+  不会把输入交给 Shell
 - 外部继承的仓库重定向变量和 Git 配置注入变量会在启动子进程前移除
 - Git 编辑器和终端凭据提示被禁用，避免后台命令挂起等待不可见输入
 - 同一时间只执行一个会修改仓库的 Git 命令
@@ -181,11 +238,20 @@ Apple Developer ID 签名或公证流程。
 │   ├── Services/     # Git 调用、流式进程、工作区扫描和文件监听
 │   ├── ViewModels/   # 应用状态、命令编排与刷新协调
 │   └── Views/        # SwiftUI 界面与主题组件
+├── Windows/
+│   ├── GitLite.Windows/             # WPF 应用、Git 服务与工作区扫描
+│   └── GitLite.Windows.SmokeTests/  # Windows Git 集成冒烟测试
+├── .github/workflows/
+│   ├── build.yml                    # 分支与 PR 双平台构建
+│   └── release.yml                  # 标签触发的双平台 Release
 └── scripts/
-    └── package_app.sh
+    ├── package_app.sh
+    └── package_windows.ps1
 ```
 
 ## 技术实现
+
+macOS：
 
 - Swift Package Manager
 - SwiftUI + AppKit
@@ -193,6 +259,14 @@ Apple Developer ID 签名或公证流程。
 - `Process` + `/usr/bin/git`
 - macOS FSEvents
 - 本地 `UserDefaults` 持久化界面偏好
+
+Windows：
+
+- .NET 8 + WPF
+- `ProcessStartInfo.ArgumentList` 参数化调用 Git for Windows
+- 异步进程、超时与进程树取消
+- `%APPDATA%/GitLite/settings.json` 持久化最近工作区
+- 自包含单文件发布，不要求目标机器预装 .NET
 
 GitLite 只读取和修改用户明确选择的本地 Git 仓库，不包含后端服务、数据库或
 遥测组件。

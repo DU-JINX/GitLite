@@ -1,0 +1,55 @@
+name: 双平台构建
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS 通用版
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+      - name: 检查 Swift 环境
+        run: swift --version
+      - name: 构建并校验 macOS 应用
+        env:
+          GITLITE_UNIVERSAL: "1"
+        run: |
+          chmod +x scripts/package_app.sh
+          ./scripts/package_app.sh
+      - name: 上传 macOS 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitLite-macOS
+          path: dist/GitLite-macOS-*.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 .NET 8 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: 编译 Windows 客户端
+        run: dotnet build Windows/GitLite.Windows/GitLite.Windows.csproj --configuration Release
+      - name: 运行 Git 服务冒烟测试
+        run: dotnet run --project Windows/GitLite.Windows.SmokeTests/GitLite.Windows.SmokeTests.csproj --configuration Release -- $env:GITHUB_WORKSPACE
+      - name: 构建并校验 Windows 应用
+        shell: pwsh
+        run: ./scripts/package_windows.ps1
+      - name: 上传 Windows 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitLite-Windows-x64
+          path: dist/GitLite-Windows-x64.zip
+          if-no-files-found: error

@@ -50,8 +50,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. 构建 release 可执行文件。
-swift build -c release
+# 1. 构建 release 可执行文件；CI 可通过环境变量生成 Intel 与 Apple Silicon 通用包。
+swift_build_arguments=(-c release)
+if [[ "${GITLITE_UNIVERSAL:-0}" == "1" ]]; then
+  swift_build_arguments+=(--arch arm64 --arch x86_64)
+fi
+swift build "${swift_build_arguments[@]}"
+release_bin_dir="$(swift build "${swift_build_arguments[@]}" --show-bin-path)"
 
 # 2. 在系统临时目录创建标准 App Bundle，避免 FileProvider 干扰签名。
 stage_root="$(mktemp -d)"
@@ -73,7 +78,7 @@ fi
 mkdir -p "${macos_dir}" "${resources_dir}" dist
 
 # 3. 复制可执行文件与应用元数据。
-cp ".build/release/GitLite" "${macos_dir}/GitLite"
+cp "${release_bin_dir}/GitLite" "${macos_dir}/GitLite"
 cp "Resources/Info.plist" "${contents_dir}/Info.plist"
 
 # 4. 清理扩展属性并进行本地签名，便于直接运行。
@@ -86,6 +91,10 @@ codesign --verify --deep --strict --verbose=2 "${app_dir}"
 
 # 6. 生成不携带 Finder 扩展属性的分发压缩包；架构跟随本机构建产物。
 build_arch="$(uname -m)"
+binary_architectures="$(lipo -archs "${macos_dir}/GitLite")"
+if [[ "${binary_architectures}" == *"arm64"* && "${binary_architectures}" == *"x86_64"* ]]; then
+  build_arch="universal"
+fi
 archive_path="dist/GitLite-macOS-${build_arch}.zip"
 rm -f "${archive_path}"
 /usr/bin/ditto -c -k --norsrc --keepParent "${app_dir}" "${archive_path}"

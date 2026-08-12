@@ -1,0 +1,77 @@
+name: 发布 GitLite
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: 构建 macOS 通用版
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+      - name: 构建并校验 macOS 应用
+        env:
+          GITLITE_UNIVERSAL: "1"
+        run: |
+          chmod +x scripts/package_app.sh
+          ./scripts/package_app.sh
+      - name: 上传 macOS 发布包
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitLite-macOS
+          path: dist/GitLite-macOS-*.zip
+          if-no-files-found: error
+
+  windows:
+    name: 构建 Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 .NET 8 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: 运行 Git 服务冒烟测试
+        run: dotnet run --project Windows/GitLite.Windows.SmokeTests/GitLite.Windows.SmokeTests.csproj --configuration Release -- $env:GITHUB_WORKSPACE
+      - name: 构建并校验 Windows 应用
+        shell: pwsh
+        run: ./scripts/package_windows.ps1
+      - name: 上传 Windows 发布包
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitLite-Windows-x64
+          path: dist/GitLite-Windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: 创建 GitHub Release
+    needs:
+      - macos
+      - windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 校验发布文件
+        run: |
+          test -f dist/GitLite-macOS-universal.zip
+          test -f dist/GitLite-Windows-x64.zip
+      - name: 创建 Release 并上传双平台产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "GitLite ${GITHUB_REF_NAME}" \
+            --notes "新增原生 Windows 客户端，并提供 macOS 通用版与 Windows x64 自包含发布包。" \
+            --generate-notes
