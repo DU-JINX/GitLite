@@ -13,7 +13,7 @@ Git 命令，底部终端则作为完整能力的补充，让可视化操作和�
 macOS 版使用 SwiftUI、AppKit 和 Swift Concurrency 构建；Windows 版使用
 .NET 8 与 WPF 构建。两个版本都直接调用系统 Git，不依赖 WebView 或 Node.js。
 
-项目当前版本为 `0.2.0`，最低支持 macOS 14 或 Windows 10。
+项目当前版本为 `0.2.1`，最低支持 macOS 14 或 Windows 10。
 
 ## 平台版本
 
@@ -22,9 +22,10 @@ macOS 版使用 SwiftUI、AppKit 和 Swift Concurrency 构建；Windows 版使�
 | macOS | SwiftUI + AppKit | `GitLite-macOS-universal.zip` | 完整版，兼容 Intel 与 Apple Silicon |
 | Windows | .NET 8 + WPF | `GitLite-Windows-x64.zip` | 原生版，发布包自带 .NET 运行时 |
 
-Windows 0.2.0 首版提供工作区扫描、仓库切换、状态与 Diff、Stage/Unstage、提交、
-本地分支切换、Fetch/Pull/Push、提交历史和受仓库边界保护的 Git 终端。macOS 版
-继续提供下文列出的完整高级工作流。
+Windows 0.2.1 采用与 macOS 版一致的三栏工作台、提交图谱、浅色/深色主题和本地
+背景图，并提供工作区扫描、仓库切换、状态与 Diff、Stage/Unstage、提交、本地分支
+切换、Fetch/Pull/Push、提交历史和受仓库边界保护的 Git 终端。macOS 版继续提供
+下文列出的完整高级工作流。
 
 ## 设计目标
 

@@ -6,7 +6,10 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using GitLite.Windows.Models;
 using GitLite.Windows.Services;
 
@@ -27,6 +30,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private string _statusMessage = "就绪";
     private int _busyOperationCount;
     private bool _suppressRepositorySelection;
+    private bool _isDarkTheme;
+    private ICollectionView? _repositoryView;
+    private ICollectionView? _branchView;
+    private ICollectionView? _commitView;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -69,6 +76,331 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         InitializeComponent();
         DataContext = this;
+        _repositoryView = CollectionViewSource.GetDefaultView(Repositories);
+        _branchView = CollectionViewSource.GetDefaultView(Branches);
+        _commitView = CollectionViewSource.GetDefaultView(Commits);
+        _repositoryView.Filter = FilterRepository;
+        _branchView.Filter = FilterBranch;
+        _commitView.Filter = FilterCommit;
+    }
+
+    /// <summary>
+    /// 在自定义顶栏空白区域拖动窗口，双击时切换最大化状态。
+    /// </summary>
+    /// <param name="sender">接收鼠标事件的顶栏。</param>
+    /// <param name="e">鼠标按键事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void TopBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (FindVisualParent<System.Windows.Controls.Button>(e.OriginalSource as DependencyObject) is not null)
+        {
+            return;
+        }
+        if (e.ClickCount == 2)
+        {
+            ToggleMaximizedState();
+            return;
+        }
+        if (e.LeftButton == MouseButtonState.Pressed)
+        {
+            DragMove();
+        }
+    }
+
+    /// <summary>
+    /// 最小化当前主窗口。
+    /// </summary>
+    /// <param name="sender">最小化按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void MinimizeWindow_Click(object sender, RoutedEventArgs e)
+    {
+        WindowState = WindowState.Minimized;
+    }
+
+    /// <summary>
+    /// 在最大化和普通窗口状态之间切换。
+    /// </summary>
+    /// <param name="sender">最大化按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void MaximizeWindow_Click(object sender, RoutedEventArgs e)
+    {
+        ToggleMaximizedState();
+    }
+
+    /// <summary>
+    /// 关闭当前主窗口。
+    /// </summary>
+    /// <param name="sender">关闭按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void CloseWindow_Click(object sender, RoutedEventArgs e)
+    {
+        Close();
+    }
+
+    /// <summary>
+    /// 窗口状态变化后同步最大化按钮图标和窗口外边距。
+    /// </summary>
+    /// <param name="sender">状态发生变化的主窗口。</param>
+    /// <param name="e">状态变更事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void Window_StateChanged(object sender, EventArgs e)
+    {
+        if (MaximizeButton is null)
+        {
+            return;
+        }
+        MaximizeButton.Content = WindowState == WindowState.Maximized ? "" : "";
+        MaximizeButton.ToolTip = WindowState == WindowState.Maximized ? "还原" : "最大化";
+    }
+
+    /// <summary>
+    /// 根据当前窗口状态执行最大化或还原。
+    /// </summary>
+    /// <returns>无返回值。</returns>
+    private void ToggleMaximizedState()
+    {
+        WindowState = WindowState == WindowState.Maximized
+            ? WindowState.Normal
+            : WindowState.Maximized;
+    }
+
+    /// <summary>
+    /// 沿视觉树向上查找指定类型的父控件。
+    /// </summary>
+    /// <typeparam name="T">需要查找的父控件类型。</typeparam>
+    /// <param name="source">开始查找的视觉对象。</param>
+    /// <returns>找到的父控件；视觉树中不存在时返回空值。</returns>
+    private static T? FindVisualParent<T>(DependencyObject? source) where T : DependencyObject
+    {
+        while (source is not null)
+        {
+            if (source is T match)
+            {
+                return match;
+            }
+            source = VisualTreeHelper.GetParent(source);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 切换内容区标签，供左侧工具轨和底部终端按钮共用。
+    /// </summary>
+    /// <param name="sender">携带目标标签索引的按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void NavigateTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { Tag: string value } && int.TryParse(value, out var index))
+        {
+            MainTabs.SelectedIndex = index;
+        }
+    }
+
+    /// <summary>
+    /// 切换与 macOS 版共享语义色的明暗主题。
+    /// </summary>
+    /// <param name="sender">主题切换按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ToggleTheme_Click(object sender, RoutedEventArgs e)
+    {
+        _isDarkTheme = !_isDarkTheme;
+        var colors = _isDarkTheme
+            ? new Dictionary<string, string>
+            {
+                ["WindowBackgroundBrush"] = "#09101A",
+                ["WindowWashBrush"] = "#C409101A",
+                ["TopBarBrush"] = "#F20C111B",
+                ["PanelBackgroundBrush"] = "#ED0B0F16",
+                ["PanelStrongBrush"] = "#F5101722",
+                ["PanelRaisedBrush"] = "#FF182130",
+                ["BorderBrush"] = "#263447",
+                ["DividerBrush"] = "#202B3B",
+                ["TextBrush"] = "#E7EDF7",
+                ["MutedTextBrush"] = "#919FAF",
+                ["TertiaryTextBrush"] = "#667588",
+                ["AccentBrush"] = "#599CFF",
+                ["AccentSoftBrush"] = "#253F62",
+                ["SelectionBrush"] = "#1E304A",
+                ["HoverBrush"] = "#192536",
+                ["SuccessBrush"] = "#50D997",
+                ["WarningBrush"] = "#F5BA3D",
+                ["DangerBrush"] = "#FF646B",
+                ["TerminalBackgroundBrush"] = "#0A0F16",
+                ["TerminalTextBrush"] = "#DCE6F3"
+            }
+            : new Dictionary<string, string>
+            {
+                ["WindowBackgroundBrush"] = "#EDF0F5",
+                ["WindowWashBrush"] = "#B8EDF0F5",
+                ["TopBarBrush"] = "#F5FFFFFF",
+                ["PanelBackgroundBrush"] = "#E8FFFFFF",
+                ["PanelStrongBrush"] = "#F8FFFFFF",
+                ["PanelRaisedBrush"] = "#FFFFFFFF",
+                ["BorderBrush"] = "#CCD2DC",
+                ["DividerBrush"] = "#D9DEE7",
+                ["TextBrush"] = "#151A24",
+                ["MutedTextBrush"] = "#667181",
+                ["TertiaryTextBrush"] = "#929BA8",
+                ["AccentBrush"] = "#1A6FEB",
+                ["AccentSoftBrush"] = "#D6E7FF",
+                ["SelectionBrush"] = "#CFE2FF",
+                ["HoverBrush"] = "#EAF1FA",
+                ["SuccessBrush"] = "#15935B",
+                ["WarningBrush"] = "#B86B06",
+                ["DangerBrush"] = "#C9303B",
+                ["TerminalBackgroundBrush"] = "#F7F9FC",
+                ["TerminalTextBrush"] = "#252B36"
+            };
+        foreach (var (key, color) in colors)
+        {
+            System.Windows.Application.Current.Resources[key] = new SolidColorBrush(
+                (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
+        }
+        BackgroundWash.Opacity = BackgroundImage.Source is null ? 1 : (_isDarkTheme ? 0.74 : 0.66);
+        StatusMessage = _isDarkTheme ? "已切换到深色主题。" : "已切换到浅色主题。";
+    }
+
+    /// <summary>
+    /// 选择一张本地图片作为主窗口背景。
+    /// </summary>
+    /// <param name="sender">背景选择按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ChooseBackground_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择 GitLite 背景图片",
+            Filter = "图片文件|*.png;*.jpg;*.jpeg;*.bmp;*.webp|所有文件|*.*",
+            CheckFileExists = true,
+            Multiselect = false
+        };
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+        try
+        {
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.UriSource = new Uri(dialog.FileName, UriKind.Absolute);
+            image.EndInit();
+            image.Freeze();
+            BackgroundImage.Source = image;
+            BackgroundImage.Opacity = _isDarkTheme ? 0.32 : 0.38;
+            BackgroundWash.Opacity = _isDarkTheme ? 0.74 : 0.66;
+            StatusMessage = $"已使用背景图片：{Path.GetFileName(dialog.FileName)}";
+        }
+        catch (Exception exception)
+        {
+            ShowError("无法读取背景图片", exception.Message);
+        }
+    }
+
+    /// <summary>
+    /// 移除当前窗口背景图片并恢复纯色主题。
+    /// </summary>
+    /// <param name="sender">移除背景按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ClearBackground_Click(object sender, RoutedEventArgs e)
+    {
+        BackgroundImage.Source = null;
+        BackgroundImage.Opacity = 0;
+        BackgroundWash.Opacity = 1;
+        StatusMessage = "已移除背景图片。";
+    }
+
+    /// <summary>
+    /// 仓库搜索文本变化后立即刷新仓库列表。
+    /// </summary>
+    /// <param name="sender">仓库搜索框。</param>
+    /// <param name="e">文本变化事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void RepositoryFilterTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        _repositoryView?.Refresh();
+    }
+
+    /// <summary>
+    /// 分支搜索文本变化后立即刷新分支列表。
+    /// </summary>
+    /// <param name="sender">分支搜索框。</param>
+    /// <param name="e">文本变化事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void BranchFilterTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        _branchView?.Refresh();
+    }
+
+    /// <summary>
+    /// 提交搜索文本变化后立即刷新提交列表。
+    /// </summary>
+    /// <param name="sender">提交搜索框。</param>
+    /// <param name="e">文本变化事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void CommitFilterTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        _commitView?.Refresh();
+    }
+
+    /// <summary>
+    /// 判断仓库是否匹配当前搜索关键字。
+    /// </summary>
+    /// <param name="item">待判断的仓库对象。</param>
+    /// <returns>匹配名称、路径或分支时返回 true。</returns>
+    private bool FilterRepository(object item)
+    {
+        if (item is not RepositorySummary repository)
+        {
+            return false;
+        }
+        var keyword = RepositoryFilterTextBox?.Text.Trim();
+        return string.IsNullOrEmpty(keyword) ||
+               repository.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+               repository.Path.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+               repository.Branch.Contains(keyword, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 判断分支是否匹配当前搜索关键字。
+    /// </summary>
+    /// <param name="item">待判断的分支对象。</param>
+    /// <returns>匹配分支名称或种类时返回 true。</returns>
+    private bool FilterBranch(object item)
+    {
+        if (item is not BranchInfo branch)
+        {
+            return false;
+        }
+        var keyword = BranchFilterTextBox?.Text.Trim();
+        return string.IsNullOrEmpty(keyword) ||
+               branch.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+               branch.KindLabel.Contains(keyword, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 判断提交是否匹配当前搜索关键字。
+    /// </summary>
+    /// <param name="item">待判断的提交对象。</param>
+    /// <returns>匹配主题、哈希或作者时返回 true。</returns>
+    private bool FilterCommit(object item)
+    {
+        if (item is not CommitInfo commit)
+        {
+            return false;
+        }
+        var keyword = CommitFilterTextBox?.Text.Trim();
+        return string.IsNullOrEmpty(keyword) ||
+               commit.Subject.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+               commit.Hash.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+               commit.Author.Contains(keyword, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

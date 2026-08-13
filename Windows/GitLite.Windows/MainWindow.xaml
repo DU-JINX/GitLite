@@ -1,223 +1,719 @@
 <Window x:Class="GitLite.Windows.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="GitLite" Width="1440" Height="900" MinWidth="1050" MinHeight="680"
-        WindowStartupLocation="CenterScreen" Loaded="Window_Loaded" Closing="Window_Closing">
-    <Grid>
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="285" />
-            <ColumnDefinition Width="*" />
-        </Grid.ColumnDefinitions>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="30" />
-        </Grid.RowDefinitions>
+        Title="GitLite"
+        Width="1440"
+        Height="900"
+        MinWidth="1080"
+        MinHeight="700"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None"
+        ResizeMode="CanResize"
+        Loaded="Window_Loaded"
+        StateChanged="Window_StateChanged"
+        Closing="Window_Closing">
+    <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+        <Grid Background="{DynamicResource WindowBackgroundBrush}">
+            <Image x:Name="BackgroundImage"
+                   Stretch="UniformToFill"
+                   Opacity="0"
+                   IsHitTestVisible="False" />
+            <Border x:Name="BackgroundWash"
+                    Background="{DynamicResource WindowWashBrush}"
+                    IsHitTestVisible="False" />
 
-        <Border Grid.RowSpan="3" Background="{StaticResource PanelBackgroundBrush}"
-                BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,1,0">
-            <DockPanel Margin="10">
-                <StackPanel DockPanel.Dock="Top">
-                    <TextBlock Text="GitLite" FontSize="25" FontWeight="SemiBold" Margin="8,7,8,2" />
-                    <TextBlock Text="Windows Git 工作台" Foreground="{StaticResource MutedTextBrush}"
-                               Margin="8,0,8,15" />
-                    <Button Content="选择工作区" Click="ChooseWorkspace_Click" HorizontalAlignment="Stretch" />
-                    <TextBlock Text="{Binding WorkspacePath}" Foreground="{StaticResource MutedTextBrush}"
-                               TextTrimming="CharacterEllipsis" ToolTip="{Binding WorkspacePath}"
-                               Margin="8,8,8,12" />
-                    <Grid Margin="5,0,5,6">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="52" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="29" />
+                </Grid.RowDefinitions>
+
+                <!-- 与 macOS 版相同的工作区顶栏。 -->
+                <Border Grid.Row="0"
+                        Background="{DynamicResource TopBarBrush}"
+                        BorderBrush="{DynamicResource DividerBrush}"
+                        BorderThickness="0,0,0,1"
+                        MouseLeftButtonDown="TopBar_MouseLeftButtonDown">
+                    <Grid>
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="220" />
+                            <ColumnDefinition Width="320" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="仓库" FontWeight="SemiBold" VerticalAlignment="Center" />
-                        <Button Grid.Column="1" Content="重新扫描" Padding="8,4" Click="ScanWorkspace_Click" />
-                    </Grid>
-                </StackPanel>
 
-                <ListBox x:Name="RepositoryList" ItemsSource="{Binding Repositories}"
-                         SelectionChanged="RepositoryList_SelectionChanged">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                            <Border Width="30" Height="30" CornerRadius="8" Background="{DynamicResource AccentBrush}">
+                                <TextBlock Text="⑂"
+                                           FontFamily="Segoe UI Symbol"
+                                           FontSize="15"
+                                           FontWeight="Bold"
+                                           Foreground="White"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Text="GitLite"
+                                       FontSize="17"
+                                       FontWeight="Bold"
+                                       Margin="10,0,0,0"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <Button Grid.Column="1"
+                                Height="34"
+                                Margin="5,0,8,0"
+                                Padding="10,0"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalAlignment="Center"
+                                Click="ChooseWorkspace_Click">
                             <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="22" />
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="18" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                <Border Grid.Column="1" Background="#3A2E24" CornerRadius="9" Padding="7,2">
-                                    <TextBlock Text="{Binding ChangeCount}" Foreground="#FFB86B" FontSize="11" />
-                                </Border>
-                                <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,5,0,0">
-                                    <TextBlock Text="" FontFamily="Segoe MDL2 Assets" Foreground="{StaticResource AccentBrush}" />
-                                    <TextBlock Text="{Binding Branch}" Foreground="{StaticResource MutedTextBrush}"
-                                               Margin="5,0,0,0" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock Text="{Binding Ahead, StringFormat= ↑{0}}" Foreground="{StaticResource SuccessBrush}" />
-                                    <TextBlock Text="{Binding Behind, StringFormat= ↓{0}}" Foreground="#FFB86B" />
+                                <TextBlock Text="▱"
+                                           FontFamily="Segoe UI Symbol"
+                                           Foreground="{DynamicResource MutedTextBrush}"
+                                           VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{Binding WorkspacePath}"
+                                           TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding WorkspacePath}"
+                                           VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="2"
+                                           Text=""
+                                           FontFamily="Segoe MDL2 Assets"
+                                           FontSize="10"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center" />
+                            </Grid>
+                        </Button>
+
+                        <StackPanel Grid.Column="2"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center">
+                            <Button Style="{StaticResource IconButtonStyle}"
+                                    FontFamily="Segoe UI Symbol"
+                                    Content="↻"
+                                    ToolTip="刷新工作区"
+                                    Click="ScanWorkspace_Click" />
+                            <Button Style="{StaticResource IconButtonStyle}"
+                                    FontFamily="Segoe UI Symbol"
+                                    Content="☼"
+                                    ToolTip="切换明暗主题"
+                                    Click="ToggleTheme_Click" />
+                            <Button Style="{StaticResource IconButtonStyle}"
+                                    FontFamily="Segoe UI Symbol"
+                                    Content="▣"
+                                    ToolTip="选择背景图片"
+                                    Click="ChooseBackground_Click" />
+                            <Button Style="{StaticResource IconButtonStyle}"
+                                    FontFamily="Segoe UI Symbol"
+                                    Content="⊘"
+                                    ToolTip="移除背景图片"
+                                    Click="ClearBackground_Click" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="3" Orientation="Horizontal">
+                            <Button Style="{StaticResource WindowButtonStyle}"
+                                    Content=""
+                                    ToolTip="最小化"
+                                    Click="MinimizeWindow_Click" />
+                            <Button x:Name="MaximizeButton"
+                                    Style="{StaticResource WindowButtonStyle}"
+                                    Content=""
+                                    ToolTip="最大化"
+                                    Click="MaximizeWindow_Click" />
+                            <Button Style="{StaticResource WindowButtonStyle}"
+                                    Content=""
+                                    ToolTip="关闭"
+                                    Click="CloseWindow_Click" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <Grid Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="230" MinWidth="175" MaxWidth="430" />
+                        <ColumnDefinition Width="7" />
+                        <ColumnDefinition Width="300" MinWidth="210" MaxWidth="500" />
+                        <ColumnDefinition Width="7" />
+                        <ColumnDefinition Width="*" MinWidth="390" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- 仓库列表。 -->
+                    <Border Grid.Column="0"
+                            Background="{DynamicResource PanelStrongBrush}"
+                            BorderBrush="{DynamicResource DividerBrush}"
+                            BorderThickness="0,0,1,0">
+                        <Grid Margin="9,9,8,8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="34" />
+                                <RowDefinition Height="36" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="34" />
+                            </Grid.RowDefinitions>
+
+                            <Grid>
+                                <TextBox x:Name="RepositoryFilterTextBox"
+                                         Tag="搜索仓库"
+                                         TextChanged="RepositoryFilterTextBox_TextChanged"
+                                         Padding="30,6,8,6" />
+                                <TextBlock Text=""
+                                           FontFamily="Segoe MDL2 Assets"
+                                           Foreground="{DynamicResource TertiaryTextBrush}"
+                                           Margin="10,0,0,0"
+                                           HorizontalAlignment="Left"
+                                           VerticalAlignment="Center"
+                                           IsHitTestVisible="False" />
+                            </Grid>
+
+                            <Grid Grid.Row="1" Margin="4,5,2,2">
+                                <TextBlock Text="仓库"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                    <TextBlock Text="{Binding Repositories.Count, StringFormat={}{0} 个}"
+                                               Foreground="{DynamicResource TertiaryTextBrush}"
+                                               FontSize="12"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource IconButtonStyle}"
+                                            Width="28" Height="28"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="↻"
+                                            ToolTip="重新扫描"
+                                            Click="ScanWorkspace_Click" />
                                 </StackPanel>
                             </Grid>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </DockPanel>
-        </Border>
 
-        <Border Grid.Column="1" Padding="9,7" Background="{StaticResource PanelBackgroundBrush}"
-                BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1">
-            <DockPanel>
-                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
-                    <Button Content="刷新" Click="Refresh_Click" IsEnabled="{Binding HasSelectedRepository}" />
-                    <Button Content="Fetch" Click="Fetch_Click" IsEnabled="{Binding HasSelectedRepository}" />
-                    <Button Content="Pull" Click="Pull_Click" IsEnabled="{Binding HasSelectedRepository}" />
-                    <Button Content="Push" Click="Push_Click" IsEnabled="{Binding HasSelectedRepository}" />
-                    <Button Content="在资源管理器中打开" Click="OpenRepository_Click"
-                            IsEnabled="{Binding HasSelectedRepository}" />
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <TextBlock Text="{Binding SelectedRepository.Branch}" FontWeight="SemiBold"
-                               Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="8" />
-                </StackPanel>
-            </DockPanel>
-        </Border>
-
-        <TabControl Grid.Column="1" Grid.Row="1" Margin="8">
-            <TabItem Header="变更">
-                <Grid Margin="4,10,4,4">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="390" MinWidth="280" />
-                        <ColumnDefinition Width="5" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-
-                    <Border Background="{StaticResource PanelBackgroundBrush}" CornerRadius="6" Padding="6">
-                        <DockPanel>
-                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="2,1,2,7">
-                                <Button Content="暂存" Click="Stage_Click" />
-                                <Button Content="取消暂存" Click="Unstage_Click" />
-                                <Button Content="全部暂存" Click="StageAll_Click" />
-                            </StackPanel>
-                            <ListBox x:Name="ChangeList" ItemsSource="{Binding Changes}"
-                                     SelectionChanged="ChangeList_SelectionChanged">
+                            <ListBox x:Name="RepositoryList"
+                                     Grid.Row="2"
+                                     ItemsSource="{Binding Repositories}"
+                                     SelectionChanged="RepositoryList_SelectionChanged">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <StackPanel>
-                                            <TextBlock Text="{Binding Path}" FontFamily="Cascadia Mono, Consolas"
+                                        <Grid MinHeight="48">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{Binding Name}"
+                                                       FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding StatusLabel}" FontSize="11"
-                                                       Foreground="{StaticResource MutedTextBrush}" Margin="0,4,0,0" />
-                                        </StackPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <Ellipse Width="6" Height="6"
+                                                         Fill="{DynamicResource AccentBrush}"
+                                                         Margin="0,0,7,0"
+                                                         VerticalAlignment="Center" />
+                                                <TextBlock Text="★"
+                                                           Foreground="{DynamicResource WarningBrush}"
+                                                           FontSize="13" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Row="1"
+                                                        Grid.ColumnSpan="2"
+                                                        Orientation="Horizontal"
+                                                        Margin="0,5,0,0">
+                                                <TextBlock Text="⑂"
+                                                           FontFamily="Segoe UI Symbol"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource MutedTextBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Text="{Binding Branch}"
+                                                           Foreground="{DynamicResource MutedTextBrush}"
+                                                           FontSize="12"
+                                                           Margin="5,0,0,0"
+                                                           TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding ChangeCount, StringFormat={}  ● {0}}"
+                                                           Foreground="{DynamicResource AccentBrush}"
+                                                           FontSize="11" />
+                                                <TextBlock Text="{Binding Ahead, StringFormat={}  ↗ {0}}"
+                                                           Foreground="{DynamicResource SuccessBrush}"
+                                                           FontSize="11" />
+                                                <TextBlock Text="{Binding Behind, StringFormat={}  ↙ {0}}"
+                                                           Foreground="{DynamicResource WarningBrush}"
+                                                           FontSize="11" />
+                                            </StackPanel>
+                                        </Grid>
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
                             </ListBox>
-                        </DockPanel>
+
+                            <Button Grid.Row="3"
+                                    Content="选择工作区"
+                                    Margin="2,4,2,0"
+                                    Click="ChooseWorkspace_Click" />
+                        </Grid>
                     </Border>
 
-                    <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#252A34" />
+                    <GridSplitter Grid.Column="1" Width="7" Cursor="SizeWE" />
 
-                    <Border Grid.Column="2" Background="#0E1014" CornerRadius="6" Padding="8">
-                        <TextBox x:Name="DiffText" Text="选择一个变更以查看 Diff。" IsReadOnly="True"
-                                 BorderThickness="0" FontFamily="Cascadia Mono, Consolas" FontSize="13"
-                                 AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap"
-                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
-                    </Border>
+                    <!-- 左侧工具轨与分支上下文，复刻 macOS 的第二栏。 -->
+                    <Border Grid.Column="2"
+                            Background="{DynamicResource PanelBackgroundBrush}"
+                            BorderBrush="{DynamicResource DividerBrush}"
+                            BorderThickness="0,0,1,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="43" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
 
-                    <Border Grid.Row="1" Grid.ColumnSpan="3" Background="{StaticResource PanelBackgroundBrush}"
-                            CornerRadius="6" Padding="8" Margin="0,8,0,0">
-                        <DockPanel>
-                            <Button DockPanel.Dock="Right" Content="提交" Padding="24,8" Click="Commit_Click" />
-                            <TextBox x:Name="CommitMessageTextBox" MinHeight="38" Margin="0,3,8,3"
-                                     VerticalContentAlignment="Center" ToolTip="输入提交信息" />
-                        </DockPanel>
-                    </Border>
-                </Grid>
-            </TabItem>
+                            <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,1,0">
+                                <StackPanel Margin="0,10,0,0">
+                                    <Button Style="{StaticResource RailButtonStyle}"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="‹" ToolTip="返回" IsEnabled="False" />
+                                    <Button Style="{StaticResource RailButtonStyle}"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="＋" ToolTip="新建分支" IsEnabled="False" />
+                                    <Button Style="{StaticResource RailButtonStyle}"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="◉" ToolTip="提交历史"
+                                            Tag="0" Click="NavigateTab_Click" />
+                                    <Button Style="{StaticResource RailButtonStyle}"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="Δ" ToolTip="工作区变更"
+                                            Tag="1" Click="NavigateTab_Click" />
+                                    <Button Style="{StaticResource RailButtonStyle}"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="⑂" ToolTip="分支"
+                                            Tag="2" Click="NavigateTab_Click" />
+                                    <Button Style="{StaticResource RailButtonStyle}"
+                                            FontFamily="Consolas"
+                                            FontSize="11"
+                                            Content=">_" ToolTip="Git 终端"
+                                            Tag="3" Click="NavigateTab_Click" />
+                                </StackPanel>
+                            </Border>
 
-            <TabItem Header="提交历史">
-                <ListBox x:Name="CommitList" ItemsSource="{Binding Commits}" Margin="4,10,4,4">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="92" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="150" />
-                                    <ColumnDefinition Width="135" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="{Binding ShortHash}" FontFamily="Cascadia Mono, Consolas"
-                                           Foreground="{StaticResource AccentBrush}" />
-                                <TextBlock Grid.Column="1" Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Grid.Column="2" Text="{Binding Author}" TextTrimming="CharacterEllipsis"
-                                           Foreground="{StaticResource MutedTextBrush}" />
-                                <TextBlock Grid.Column="3" Text="{Binding DisplayTime}"
-                                           Foreground="{StaticResource MutedTextBrush}" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </TabItem>
+                            <Grid Grid.Column="1" Margin="9,9,8,8">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="34" />
+                                    <RowDefinition Height="42" />
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
 
-            <TabItem Header="分支">
-                <Grid Margin="4,10,4,4">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-                    <TextBlock Text="双击本地分支即可切换；远程分支只读展示。"
-                               Foreground="{StaticResource MutedTextBrush}" Margin="8" />
-                    <ListBox x:Name="BranchList" Grid.Row="1" ItemsSource="{Binding Branches}"
-                             MouseDoubleClick="BranchList_MouseDoubleClick">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
                                 <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="70" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Text="{Binding DisplayName}" FontFamily="Cascadia Mono, Consolas" />
-                                    <TextBlock Grid.Column="1" Text="{Binding KindLabel}"
-                                               Foreground="{StaticResource MutedTextBrush}" />
+                                    <TextBox x:Name="BranchFilterTextBox"
+                                             Tag="分支或标签"
+                                             TextChanged="BranchFilterTextBox_TextChanged"
+                                             Padding="30,6,8,6" />
+                                    <TextBlock Text=""
+                                               FontFamily="Segoe MDL2 Assets"
+                                               Foreground="{DynamicResource TertiaryTextBrush}"
+                                               Margin="10,0,0,0"
+                                               HorizontalAlignment="Left"
+                                               VerticalAlignment="Center"
+                                               IsHitTestVisible="False" />
                                 </Grid>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                </Grid>
-            </TabItem>
 
-            <TabItem Header="Git 终端">
-                <Grid Margin="4,10,4,4">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <TextBox x:Name="TerminalOutput" IsReadOnly="True" AcceptsReturn="True"
-                             FontFamily="Cascadia Mono, Consolas" FontSize="13" BorderThickness="0"
-                             Background="#0B0D10" VerticalScrollBarVisibility="Auto"
-                             HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap" />
-                    <DockPanel Grid.Row="1" Margin="0,8,0,0">
-                        <Button DockPanel.Dock="Right" Content="运行" Click="RunTerminal_Click" />
-                        <TextBox x:Name="TerminalInput" VerticalContentAlignment="Center"
-                                 KeyDown="TerminalInput_KeyDown" ToolTip="输入 status、log -5 或 git pull" />
-                    </DockPanel>
-                </Grid>
-            </TabItem>
-        </TabControl>
+                                <Grid Grid.Row="1" Margin="4,4,2,2">
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="HEAD（当前分支）"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <TextBlock Text="{Binding SelectedRepository.Branch}"
+                                                   Foreground="{DynamicResource AccentBrush}"
+                                                   FontWeight="SemiBold"
+                                                   Margin="0,3,0,0" />
+                                    </StackPanel>
+                                        <Button HorizontalAlignment="Right"
+                                            Style="{StaticResource IconButtonStyle}"
+                                            FontFamily="Segoe UI Symbol"
+                                            Content="↻"
+                                            ToolTip="刷新当前仓库"
+                                            Click="Refresh_Click"
+                                            IsEnabled="{Binding HasSelectedRepository}" />
+                                </Grid>
 
-        <Border Grid.Column="1" Grid.Row="2" Background="{StaticResource PanelBackgroundBrush}"
-                BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0">
-            <Grid Margin="10,0">
-                <TextBlock Text="{Binding StatusMessage}" VerticalAlignment="Center"
-                           Foreground="{StaticResource MutedTextBrush}" />
-                <ProgressBar Width="130" Height="3" HorizontalAlignment="Right" IsIndeterminate="True"
-                             Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                <ListBox x:Name="BranchList"
+                                         Grid.Row="2"
+                                         ItemsSource="{Binding Branches}"
+                                         MouseDoubleClick="BranchList_MouseDoubleClick">
+                                    <ListBox.GroupStyle>
+                                        <GroupStyle />
+                                    </ListBox.GroupStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid MinHeight="24">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="22" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="⑂"
+                                                           FontFamily="Segoe UI Symbol"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource MutedTextBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1"
+                                                           Text="{Binding DisplayName}"
+                                                           FontFamily="Cascadia Mono, Consolas"
+                                                           FontSize="12"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="2"
+                                                           Text="{Binding KindLabel}"
+                                                           Foreground="{DynamicResource TertiaryTextBrush}"
+                                                           FontSize="11"
+                                                           VerticalAlignment="Center" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <StackPanel Grid.Row="3" Margin="2,8,2,0">
+                                    <Separator Background="{DynamicResource DividerBrush}" />
+                                    <Button Content="在资源管理器中打开"
+                                            Margin="0,7,0,0"
+                                            Click="OpenRepository_Click"
+                                            IsEnabled="{Binding HasSelectedRepository}" />
+                                </StackPanel>
+                            </Grid>
+                        </Grid>
+                    </Border>
+
+                    <GridSplitter Grid.Column="3" Width="7" Cursor="SizeWE" />
+
+                    <!-- 内容区默认展示提交图谱，标签顺序与 macOS 保持一致。 -->
+                    <Border Grid.Column="4" Background="{DynamicResource PanelBackgroundBrush}">
+                        <TabControl x:Name="MainTabs" SelectedIndex="0">
+                            <TabItem Header="日志">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="48" />
+                                        <RowDefinition Height="32" />
+                                        <RowDefinition Height="*" />
+                                    </Grid.RowDefinitions>
+
+                                    <Grid Margin="10,8,10,5">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid>
+                                            <TextBox x:Name="CommitFilterTextBox"
+                                                     Tag="文本或哈希"
+                                                     TextChanged="CommitFilterTextBox_TextChanged"
+                                                     Padding="30,6,8,6" />
+                                            <TextBlock Text=""
+                                                       FontFamily="Segoe MDL2 Assets"
+                                                       Foreground="{DynamicResource TertiaryTextBrush}"
+                                                       Margin="10,0,0,0"
+                                                       HorizontalAlignment="Left"
+                                                       VerticalAlignment="Center"
+                                                       IsHitTestVisible="False" />
+                                        </Grid>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="8,0,0,0">
+                                            <Button Content="Fetch" Click="Fetch_Click"
+                                                    IsEnabled="{Binding HasSelectedRepository}" />
+                                            <Button Content="Pull" Click="Pull_Click"
+                                                    IsEnabled="{Binding HasSelectedRepository}" />
+                                            <Button Content="Push" Click="Push_Click"
+                                                    IsEnabled="{Binding HasSelectedRepository}" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Grid Grid.Row="1"
+                                          Margin="10,0,10,0"
+                                          Background="{DynamicResource PanelStrongBrush}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="42" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="150" />
+                                            <ColumnDefinition Width="145" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="1" Text="主题"
+                                                   Foreground="{DynamicResource MutedTextBrush}"
+                                                   FontSize="12" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2" Text="作者"
+                                                   Foreground="{DynamicResource MutedTextBrush}"
+                                                   FontSize="12" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3" Text="日期"
+                                                   Foreground="{DynamicResource MutedTextBrush}"
+                                                   FontSize="12" VerticalAlignment="Center" />
+                                    </Grid>
+
+                                    <ListBox x:Name="CommitList"
+                                             Grid.Row="2"
+                                             ItemsSource="{Binding Commits}"
+                                             Margin="10,0,10,8">
+                                        <ListBox.ItemContainerStyle>
+                                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                                <Setter Property="Padding" Value="0" />
+                                                <Setter Property="Margin" Value="0" />
+                                            </Style>
+                                        </ListBox.ItemContainerStyle>
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Height="34">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="42" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="150" />
+                                                        <ColumnDefinition Width="145" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <Grid>
+                                                        <Border Width="2" Background="{DynamicResource AccentBrush}"
+                                                                HorizontalAlignment="Center" />
+                                                        <Ellipse Width="10" Height="10"
+                                                                 Fill="{DynamicResource PanelStrongBrush}"
+                                                                 Stroke="{DynamicResource AccentBrush}"
+                                                                 StrokeThickness="2"
+                                                                 HorizontalAlignment="Center"
+                                                                 VerticalAlignment="Center" />
+                                                    </Grid>
+                                                    <StackPanel Grid.Column="1"
+                                                                Orientation="Horizontal"
+                                                                VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding Subject}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <Border Background="{DynamicResource AccentSoftBrush}"
+                                                                CornerRadius="4"
+                                                                Margin="8,0,0,0"
+                                                                Padding="5,2">
+                                                            <TextBlock Text="{Binding ShortHash}"
+                                                                       Foreground="{DynamicResource AccentBrush}"
+                                                                       FontFamily="Cascadia Mono, Consolas"
+                                                                       FontSize="10" />
+                                                        </Border>
+                                                    </StackPanel>
+                                                    <TextBlock Grid.Column="2"
+                                                               Text="{Binding Author}"
+                                                               Foreground="{DynamicResource MutedTextBrush}"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="3"
+                                                               Text="{Binding DisplayTime}"
+                                                               Foreground="{DynamicResource MutedTextBrush}"
+                                                               FontSize="12"
+                                                               VerticalAlignment="Center" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Grid>
+                            </TabItem>
+
+                            <TabItem>
+                                <TabItem.Header>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="变更" />
+                                        <Border Background="{DynamicResource AccentSoftBrush}"
+                                                CornerRadius="9" Padding="6,1" Margin="6,0,0,0">
+                                            <TextBlock Text="{Binding Changes.Count}"
+                                                       Foreground="{DynamicResource AccentBrush}"
+                                                       FontSize="11" />
+                                        </Border>
+                                    </StackPanel>
+                                </TabItem.Header>
+                                <Grid Margin="9">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="390" MinWidth="270" />
+                                        <ColumnDefinition Width="7" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="*" />
+                                        <RowDefinition Height="60" />
+                                    </Grid.RowDefinitions>
+
+                                    <Border Background="{DynamicResource PanelStrongBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1" CornerRadius="8">
+                                        <DockPanel Margin="6">
+                                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="1,1,1,7">
+                                                <Button Content="暂存" Click="Stage_Click" />
+                                                <Button Content="取消暂存" Click="Unstage_Click" />
+                                                <Button Content="全部暂存" Click="StageAll_Click" />
+                                            </StackPanel>
+                                            <ListBox x:Name="ChangeList"
+                                                     ItemsSource="{Binding Changes}"
+                                                     SelectionChanged="ChangeList_SelectionChanged">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid MinHeight="39">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="24" />
+                                                                <ColumnDefinition Width="*" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <Border Width="7" Height="7" CornerRadius="4"
+                                                                    Background="{DynamicResource AccentBrush}"
+                                                                    VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="1">
+                                                                <TextBlock Text="{Binding Path}"
+                                                                           FontFamily="Cascadia Mono, Consolas"
+                                                                           FontSize="12"
+                                                                           TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Text="{Binding StatusLabel}"
+                                                                           FontSize="11"
+                                                                           Foreground="{DynamicResource MutedTextBrush}"
+                                                                           Margin="0,3,0,0" />
+                                                            </StackPanel>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                        </DockPanel>
+                                    </Border>
+
+                                    <GridSplitter Grid.Column="1" Width="7" Cursor="SizeWE" />
+
+                                    <Border Grid.Column="2"
+                                            Background="{DynamicResource TerminalBackgroundBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1" CornerRadius="8" Padding="8">
+                                        <TextBox x:Name="DiffText"
+                                                 Text="选择一个变更以查看 Diff。"
+                                                 IsReadOnly="True"
+                                                 Background="Transparent"
+                                                 BorderThickness="0"
+                                                 FontFamily="Cascadia Mono, Consolas"
+                                                 FontSize="12"
+                                                 AcceptsReturn="True"
+                                                 AcceptsTab="True"
+                                                 TextWrapping="NoWrap"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 HorizontalScrollBarVisibility="Auto" />
+                                    </Border>
+
+                                    <Border Grid.Row="1" Grid.ColumnSpan="3"
+                                            Background="{DynamicResource PanelStrongBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1" CornerRadius="8"
+                                            Margin="0,8,0,0" Padding="7">
+                                        <DockPanel>
+                                            <Button DockPanel.Dock="Right"
+                                                    Style="{StaticResource PrimaryButtonStyle}"
+                                                    Content="提交"
+                                                    Padding="22,6"
+                                                    Click="Commit_Click" />
+                                            <TextBox x:Name="CommitMessageTextBox"
+                                                     Tag="输入提交信息"
+                                                     Margin="0,0,7,0"
+                                                     VerticalContentAlignment="Center" />
+                                        </DockPanel>
+                                    </Border>
+                                </Grid>
+                            </TabItem>
+
+                            <TabItem Header="分支">
+                                <Grid Margin="12">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="*" />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Text="双击左侧本地分支即可切换；远程分支仅展示。"
+                                               Foreground="{DynamicResource MutedTextBrush}"
+                                               Margin="8,5,8,10" />
+                                    <ListBox Grid.Row="1" ItemsSource="{Binding Branches}">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid MinHeight="32">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="36" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="90" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Text="⑂" FontFamily="Segoe UI Symbol"
+                                                               Foreground="{DynamicResource AccentBrush}"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding DisplayName}"
+                                                               FontFamily="Cascadia Mono, Consolas"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="2" Text="{Binding KindLabel}"
+                                                               Foreground="{DynamicResource MutedTextBrush}"
+                                                               VerticalAlignment="Center" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Grid>
+                            </TabItem>
+
+                            <TabItem Header="Git 终端">
+                                <Grid Margin="10">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="*" />
+                                        <RowDefinition Height="44" />
+                                    </Grid.RowDefinitions>
+                                    <Border Background="{DynamicResource TerminalBackgroundBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1" CornerRadius="8" Padding="6">
+                                        <TextBox x:Name="TerminalOutput"
+                                                 IsReadOnly="True"
+                                                 AcceptsReturn="True"
+                                                 Background="Transparent"
+                                                 Foreground="{DynamicResource TerminalTextBrush}"
+                                                 BorderThickness="0"
+                                                 FontFamily="Cascadia Mono, Consolas"
+                                                 FontSize="12"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 HorizontalScrollBarVisibility="Auto"
+                                                 TextWrapping="NoWrap" />
+                                    </Border>
+                                    <DockPanel Grid.Row="1" Margin="0,8,0,0">
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Content="运行"
+                                                Padding="22,5"
+                                                Click="RunTerminal_Click" />
+                                        <TextBox x:Name="TerminalInput"
+                                                 Tag="输入 status、log -5 或 git pull"
+                                                 Margin="0,0,7,0"
+                                                 VerticalContentAlignment="Center"
+                                                 KeyDown="TerminalInput_KeyDown" />
+                                    </DockPanel>
+                                </Grid>
+                            </TabItem>
+                        </TabControl>
+                    </Border>
+                </Grid>
+
+                <!-- 状态条对应 macOS 底部的终端收纳栏。 -->
+                <Border Grid.Row="2"
+                        Background="{DynamicResource PanelStrongBrush}"
+                        BorderBrush="{DynamicResource DividerBrush}"
+                        BorderThickness="0,1,0,0">
+                    <Grid Margin="10,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text=">_"
+                                   FontFamily="Consolas"
+                                   Foreground="{DynamicResource AccentBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding StatusMessage}"
+                                   Foreground="{DynamicResource MutedTextBrush}"
+                                   FontSize="12"
+                                   Margin="7,0,0,0"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ProgressBar Width="110" Height="3"
+                                         Margin="0,0,10,0"
+                                         IsIndeterminate="True"
+                                         Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibilityConverter}}" />
+                            <Button Content="终端"
+                                    Height="24" MinHeight="0"
+                                    Padding="8,1" Margin="0"
+                                    Tag="3" Click="NavigateTab_Click" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
             </Grid>
-        </Border>
-    </Grid>
+        </Grid>
+    </Border>
 </Window>
