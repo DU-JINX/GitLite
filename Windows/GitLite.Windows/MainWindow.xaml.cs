@@ -17,10 +17,12 @@ using GitLite.Windows.Services;
 using Brush = System.Windows.Media.Brush;
 using Brushes = System.Windows.Media.Brushes;
 using Button = System.Windows.Controls.Button;
+using CheckBox = System.Windows.Controls.CheckBox;
 using FontFamily = System.Windows.Media.FontFamily;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
 using Orientation = System.Windows.Controls.Orientation;
 using TextBox = System.Windows.Controls.TextBox;
+using TreeView = System.Windows.Controls.TreeView;
 
 namespace GitLite.Windows;
 
@@ -41,8 +43,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private WorkspaceService.WorkspaceSettings _settings = new();
     private RepositorySummary? _selectedRepository;
     private ReferenceTreeNode? _selectedReference;
+    private ChangeTreeNode? _selectedChangeNode;
     private string _workspacePath = "选择工作区";
     private string _statusMessage = "就绪";
+    private string _authorDisplay = "未配置 Git 作者";
+    private string _selectedChangePath = "Diff 预览";
+    private string _selectedChangeStatus = string.Empty;
     private string _selectedAuthor = "用户";
     private string? _currentAuthorEmail;
     private string _dateFilter = "all";
@@ -54,14 +60,16 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private bool _isRepositoryPaneCollapsed;
     private bool _isBranchPaneCollapsed;
     private bool _isTerminalExpanded;
+    private bool _showsUnfavoriteRepositories;
     private bool _showsOnlyMyBranches;
     private bool _logRegexEnabled;
     private bool _logCaseSensitive;
     private bool _newestCommitFirst = true;
     private bool _showCommitGraph = true;
     private bool _isInitializingAppearance = true;
-    private double _lastRepositoryPaneWidth = 291;
-    private double _lastBranchPaneWidth = 209;
+    private double _lastRepositoryPaneWidth = 333;
+    private double _lastBranchPaneWidth = 231;
+    private double _lastChangesPaneWidth = 380;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -69,6 +77,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     public ObservableCollection<WorkingTreeChange> Changes { get; } = [];
     public ObservableCollection<CommitInfo> Commits { get; } = [];
     public ObservableCollection<ReferenceTreeNode> ReferenceTree { get; } = [];
+    public ObservableCollection<ChangeTreeNode> ChangeTree { get; } = [];
 
     public string WorkspacePath
     {
@@ -80,6 +89,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         get => _statusMessage;
         private set => SetField(ref _statusMessage, value);
+    }
+
+    public string AuthorDisplay
+    {
+        get => _authorDisplay;
+        private set => SetField(ref _authorDisplay, value);
+    }
+
+    public string SelectedChangePath
+    {
+        get => _selectedChangePath;
+        private set => SetField(ref _selectedChangePath, value);
+    }
+
+    public string SelectedChangeStatus
+    {
+        get => _selectedChangeStatus;
+        private set => SetField(ref _selectedChangeStatus, value);
     }
 
     public RepositorySummary? SelectedRepository
@@ -117,6 +144,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     public bool CanCompareSelectedBranch => SelectedReference?.Branch is { IsCurrent: false };
     public bool IsBusy => _busyOperationCount > 0;
     public bool ShowCommitGraph => _showCommitGraph;
+    public string UnfavoriteRepositoryLabel =>
+        $"未收藏项目 · {Repositories.Count(repository => !repository.IsFavorite)}";
 
     /// <summary>
     /// 创建主窗口、初始化集合视图和日志筛选项。
@@ -260,6 +289,33 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
+    /// 右键点击树行或提交行时先同步选择，确保上下文菜单作用于指针下的项目。
+    /// </summary>
+    /// <param name="sender">分支树、变更树或提交列表。</param>
+    /// <param name="e">鼠标右键事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void SelectContextItem_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var source = e.OriginalSource as DependencyObject;
+        if (sender is TreeView)
+        {
+            var treeItem = FindVisualParent<TreeViewItem>(source);
+            if (treeItem is not null)
+            {
+                treeItem.IsSelected = true;
+                treeItem.Focus();
+            }
+            return;
+        }
+        var listItem = FindVisualParent<ListBoxItem>(source);
+        if (listItem is not null)
+        {
+            listItem.IsSelected = true;
+            listItem.Focus();
+        }
+    }
+
+    /// <summary>
     /// 显示目录选择器并扫描新工作区。
     /// </summary>
     /// <param name="sender">工作区选择按钮。</param>
@@ -326,6 +382,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
             _suppressRepositorySelection = true;
             ReplaceCollection(Repositories, summaries);
+            OnPropertyChanged(nameof(UnfavoriteRepositoryLabel));
+            _repositoryView?.Refresh();
             RepositoryList.SelectedItem = summaries.FirstOrDefault(summary => summary.Path == previousPath)
                                           ?? summaries.FirstOrDefault();
             SelectedRepository = RepositoryList.SelectedItem as RepositorySummary;
@@ -421,7 +479,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         BeginBusy($"正在读取 {repository.Name}……");
         try
         {
-            var details = await _gitService.GetDetailsAsync(repository.Path, token);
+            var details = await _gitService.GetDetailsAsync(
+                repository.Path,
+                token,
+                _settings.ShowIgnoredChanges);
             if (SelectedRepository?.Path != repository.Path)
             {
                 return;
@@ -438,7 +499,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             ReplaceCollection(Changes, details.Changes);
             ReplaceCollection(Commits, details.Commits);
             BuildReferenceTree(details.AuthorEmail);
+            BuildChangeTree(repository.Name);
             PopulateAuthorFilter(details.Commits);
+            AuthorDisplay = details.AuthorName is null
+                ? "未配置 Git 作者"
+                : details.AuthorEmail is null
+                    ? details.AuthorName
+                    : $"{details.AuthorName} <{details.AuthorEmail}>";
+            SelectedChangePath = "Diff 预览";
+            SelectedChangeStatus = string.Empty;
             DiffText.Text = details.Changes.Count == 0 ? "工作区干净。" : "选择一个变更以查看 Diff。";
             UpdateRepositorySummary(details.Summary with { IsFavorite = repository.IsFavorite });
             SelectedReference = FindCurrentBranchNode(ReferenceTree);
@@ -529,6 +598,166 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             }
         }
         ReplaceCollection(ReferenceTree, roots);
+    }
+
+    /// <summary>
+    /// 按 macOS 版的状态、仓库模块和目录层级构建变更树。
+    /// </summary>
+    /// <param name="repositoryName">当前仓库显示名称。</param>
+    /// <returns>无返回值。</returns>
+    private void BuildChangeTree(string repositoryName)
+    {
+        // 1. 将同一文件按暂存区和工作区状态拆到对应分组。
+        var conflicts = Changes.Where(change => change.IsConflicted).ToArray();
+        var staged = Changes.Where(change => change.HasStagedChanges && !change.IsConflicted).ToArray();
+        var changed = Changes.Where(change =>
+            change.HasUnstagedChanges &&
+            !change.IsConflicted &&
+            !change.IsUntracked &&
+            !change.IsIgnored).ToArray();
+        var untracked = Changes.Where(change => change.IsUntracked).ToArray();
+        var ignored = Changes.Where(change => change.IsIgnored).ToArray();
+
+        // 2. 使用与 macOS 相同的分组顺序和默认展开状态创建节点。
+        var roots = new List<ChangeTreeNode>();
+        AddChangeSection(roots, "conflicts", "合并冲突", conflicts, ChangeDiffScope.Unstaged, false, true, repositoryName);
+        AddChangeSection(roots, "staged", "已暂存", staged, ChangeDiffScope.Staged, true, false, repositoryName);
+        AddChangeSection(roots, "changed", "更改", changed, ChangeDiffScope.Unstaged, true, false, repositoryName);
+        AddChangeSection(roots, "untracked", "未进行版本管理的文件", untracked, ChangeDiffScope.Unstaged, true, false, repositoryName);
+        AddChangeSection(roots, "ignored", "忽略的文件", ignored, ChangeDiffScope.Unstaged, true, false, repositoryName);
+
+        // 3. 原位替换绑定集合，并同步空工作区状态。
+        ReplaceCollection(ChangeTree, roots);
+        CleanWorkspacePanel.Visibility = roots.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ChangeTreeView.Visibility = roots.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        _selectedChangeNode = null;
+    }
+
+    /// <summary>
+    /// 向变更树加入一个非空状态分组及其仓库模块节点。
+    /// </summary>
+    /// <param name="roots">变更树根节点集合。</param>
+    /// <param name="id">状态分组稳定标识。</param>
+    /// <param name="title">状态分组标题。</param>
+    /// <param name="changes">属于该状态的文件变更。</param>
+    /// <param name="scope">预览差异使用的 Git 区域。</param>
+    /// <param name="allowsStaging">该状态是否允许暂存或取消暂存。</param>
+    /// <param name="isConflict">是否为冲突状态。</param>
+    /// <param name="repositoryName">仓库模块显示名称。</param>
+    /// <returns>无返回值。</returns>
+    private void AddChangeSection(
+        ICollection<ChangeTreeNode> roots,
+        string id,
+        string title,
+        IReadOnlyList<WorkingTreeChange> changes,
+        ChangeDiffScope scope,
+        bool allowsStaging,
+        bool isConflict,
+        string repositoryName)
+    {
+        if (changes.Count == 0)
+        {
+            return;
+        }
+        var section = new ChangeTreeNode
+        {
+            Id = id,
+            Name = title,
+            SecondaryText = $"{changes.Count} 个文件",
+            Kind = ChangeTreeNodeKind.Section,
+            Scope = scope,
+            AllowsStaging = allowsStaging,
+            IsChecked = scope == ChangeDiffScope.Staged,
+            IsConflict = isConflict
+        };
+        var parent = section;
+        if (_settings.GroupChangesByModule)
+        {
+            var module = new ChangeTreeNode
+            {
+                Id = $"{id}:module:{repositoryName}",
+                Name = repositoryName,
+                Kind = ChangeTreeNodeKind.Module,
+                Scope = scope,
+                AllowsStaging = allowsStaging,
+                IsChecked = scope == ChangeDiffScope.Staged,
+                IsConflict = isConflict
+            };
+            section.Children.Add(module);
+            parent = module;
+        }
+        foreach (var change in changes.OrderBy(change => change.Path, StringComparer.OrdinalIgnoreCase))
+        {
+            AddChangePath(
+                parent,
+                id,
+                change,
+                scope,
+                allowsStaging,
+                isConflict,
+                _settings.GroupChangesByDirectory);
+        }
+        roots.Add(section);
+    }
+
+    /// <summary>
+    /// 将单个文件按仓库相对路径插入目录树。
+    /// </summary>
+    /// <param name="root">状态或仓库模块根节点。</param>
+    /// <param name="sectionId">所属状态分组标识。</param>
+    /// <param name="change">真实文件变更。</param>
+    /// <param name="scope">预览差异使用的 Git 区域。</param>
+    /// <param name="allowsStaging">是否允许暂存切换。</param>
+    /// <param name="isConflict">是否为冲突变更。</param>
+    /// <param name="groupsByDirectory">是否按路径生成目录节点。</param>
+    /// <returns>无返回值。</returns>
+    private static void AddChangePath(
+        ChangeTreeNode root,
+        string sectionId,
+        WorkingTreeChange change,
+        ChangeDiffScope scope,
+        bool allowsStaging,
+        bool isConflict,
+        bool groupsByDirectory)
+    {
+        var components = change.Path
+            .Replace('\\', '/')
+            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parent = root;
+        var directoryCount = groupsByDirectory ? Math.Max(0, components.Length - 1) : 0;
+        for (var index = 0; index < directoryCount; index++)
+        {
+            var directoryPath = string.Join('/', components.Take(index + 1));
+            var directoryId = $"{sectionId}:directory:{directoryPath}";
+            var directory = parent.Children.FirstOrDefault(node => node.Id == directoryId);
+            if (directory is null)
+            {
+                directory = new ChangeTreeNode
+                {
+                    Id = directoryId,
+                    Name = components[index],
+                    Kind = ChangeTreeNodeKind.Folder,
+                    Scope = scope,
+                    AllowsStaging = allowsStaging,
+                    IsChecked = scope == ChangeDiffScope.Staged,
+                    IsConflict = isConflict
+                };
+                parent.Children.Add(directory);
+            }
+            parent = directory;
+        }
+        parent.Children.Add(new ChangeTreeNode
+        {
+            Id = $"{sectionId}:file:{change.Path}",
+            Name = groupsByDirectory ? change.FileName : change.Path,
+            SecondaryText = change.StatusLabel,
+            Kind = ChangeTreeNodeKind.File,
+            Scope = scope,
+            Change = change,
+            AllowsStaging = allowsStaging,
+            IsChecked = scope == ChangeDiffScope.Staged,
+            IsConflict = isConflict
+        });
     }
 
     /// <summary>
@@ -663,11 +892,31 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             return false;
         }
-        var keyword = RepositoryFilterTextBox?.Text.Trim();
-        return string.IsNullOrEmpty(keyword) ||
-               repository.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-               repository.Path.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-               repository.Branch.Contains(keyword, StringComparison.OrdinalIgnoreCase);
+        var keyword = RepositoryFilterTextBox?.Text.Trim() ?? string.Empty;
+        var matchesKeyword = keyword.Length == 0 ||
+                             repository.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+                             repository.Path.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+                             repository.Branch.Contains(keyword, StringComparison.OrdinalIgnoreCase);
+        if (!matchesKeyword)
+        {
+            return false;
+        }
+        return repository.IsFavorite || _showsUnfavoriteRepositories || keyword.Length > 0;
+    }
+
+    /// <summary>
+    /// 展开或收起未收藏仓库，并在搜索时继续显示全部匹配项。
+    /// </summary>
+    /// <param name="sender">未收藏仓库入口按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ToggleUnfavoriteRepositories_Click(object sender, RoutedEventArgs e)
+    {
+        _showsUnfavoriteRepositories = !_showsUnfavoriteRepositories;
+        UnfavoriteRepositoriesChevron.Icon = _showsUnfavoriteRepositories
+            ? FluentIcons.Common.Icon.ChevronDown
+            : FluentIcons.Common.Icon.ChevronRight;
+        _repositoryView?.Refresh();
     }
 
     /// <summary>
@@ -695,6 +944,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             RepositoryList.SelectedItem = updated;
         }
         _repositoryView?.Refresh();
+        OnPropertyChanged(nameof(UnfavoriteRepositoryLabel));
         SaveUiSettings();
         e.Handled = true;
     }
@@ -745,6 +995,18 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
+    /// 结束拖动变更区分隔条后保存 macOS 对应的工具窗宽度。
+    /// </summary>
+    /// <param name="sender">变更区分隔条。</param>
+    /// <param name="e">拖动完成事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ChangesSplitter_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        _lastChangesPaneWidth = Math.Clamp(ChangesColumn.ActualWidth, 0, 720);
+        SaveUiSettings();
+    }
+
+    /// <summary>
     /// 按当前折叠状态更新仓库列宽和对应内容。
     /// </summary>
     /// <returns>无返回值。</returns>
@@ -762,7 +1024,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>无返回值。</returns>
     private void ApplyBranchPaneState()
     {
-        BranchColumn.Width = new GridLength(_isBranchPaneCollapsed ? 35 : Math.Clamp(_lastBranchPaneWidth, 180, 520));
+        BranchColumn.Width = new GridLength(_isBranchPaneCollapsed ? 36 : Math.Clamp(_lastBranchPaneWidth, 180, 520));
         BranchExpandedPanel.Visibility = _isBranchPaneCollapsed ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -789,6 +1051,245 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void BranchTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
         SelectedReference = e.NewValue as ReferenceTreeNode;
+    }
+
+    /// <summary>
+    /// 根据所选本地分支、远程分支或标签创建原生右键操作菜单。
+    /// </summary>
+    /// <param name="sender">分支树。</param>
+    /// <param name="e">右键菜单打开事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void BranchTree_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        e.Handled = true;
+        var selectedReference = SelectedReference;
+        if (selectedReference is null || !selectedReference.CanSelect)
+        {
+            return;
+        }
+        var menu = new ContextMenu { PlacementTarget = BranchTree };
+        if (selectedReference.Branch is BranchInfo branch)
+        {
+            menu.Items.Add(CreateMenuItem(
+                branch.IsRemote ? "签出并跟踪" : "切换到此分支",
+                async () => await CheckoutBranchAsync(branch),
+                !branch.IsCurrent));
+            if (!branch.IsRemote)
+            {
+                menu.Items.Add(CreateMenuItem("拉取", async () => await PullBranchAsync(branch), branch.IsCurrent));
+                menu.Items.Add(CreateMenuItem("推送", async () => await PushBranchAsync(branch)));
+            }
+            menu.Items.Add(CreateMenuItem("获取", async () => await FetchBranchAsync(branch)));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(CreateMenuItem("从此新建分支…", async () => await CreateBranchFromAsync(branch)));
+            menu.Items.Add(CreateMenuItem("重命名…", async () => await RenameBranchAsync(branch), !branch.IsRemote));
+            menu.Items.Add(CreateMenuItem("创建工作树…", async () => await CreateWorktreeAsync(branch)));
+            if (!branch.IsCurrent)
+            {
+                menu.Items.Add(new Separator());
+                menu.Items.Add(CreateMenuItem("合并到当前分支…", async () => await MergeBranchAsync(branch)));
+                menu.Items.Add(CreateMenuItem("将当前分支变基到此处…", async () => await RebaseOntoBranchAsync(branch)));
+                menu.Items.Add(CreateMenuItem("与当前分支比较", () => CompareBranch_Click(this, new RoutedEventArgs())));
+            }
+            menu.Items.Add(new Separator());
+            menu.Items.Add(CreateMenuItem(branch.IsFavorite ? "取消收藏" : "收藏", () => ToggleFavoriteBranch(branch)));
+            menu.Items.Add(CreateMenuItem("在日志中定位", () => NavigateBranchToLog_Click(this, new RoutedEventArgs())));
+            menu.Items.Add(CreateMenuItem("复制分支名", () => System.Windows.Clipboard.SetText(branch.Name)));
+            if (!branch.IsCurrent)
+            {
+                menu.Items.Add(new Separator());
+                menu.Items.Add(CreateMenuItem("删除…", () => DeleteBranch_Click(this, new RoutedEventArgs())));
+            }
+        }
+        else if (selectedReference.Tag is TagInfo tag)
+        {
+            menu.Items.Add(CreateMenuItem("在日志中定位", () => NavigateBranchToLog_Click(this, new RoutedEventArgs())));
+            menu.Items.Add(CreateMenuItem("复制标签名", () => System.Windows.Clipboard.SetText(tag.Name)));
+        }
+        menu.IsOpen = menu.Items.Count > 0;
+    }
+
+    /// <summary>
+    /// 切换本地分支，或从远程分支创建跟踪分支。
+    /// </summary>
+    /// <param name="branch">需要签出的分支。</param>
+    /// <returns>表示签出完成的任务。</returns>
+    private async Task CheckoutBranchAsync(BranchInfo branch)
+    {
+        if (branch.IsCurrent)
+        {
+            return;
+        }
+        var arguments = branch.IsRemote
+            ? new[] { "switch", "--track", branch.Name }
+            : new[] { "switch", branch.Name };
+        await RunMutationAsync(arguments, $"已切换到 {branch.Name}。");
+    }
+
+    /// <summary>
+    /// 从指定分支创建并切换到新本地分支。
+    /// </summary>
+    /// <param name="branch">新分支起点。</param>
+    /// <returns>表示创建完成的任务。</returns>
+    private async Task CreateBranchFromAsync(BranchInfo branch)
+    {
+        var name = PromptForText("新建分支", $"从 {branch.Name} 新建分支", string.Empty);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+        var trimmedName = name.Trim();
+        var arguments = branch.IsRemote
+            ? new[] { "switch", "-c", trimmedName, "--track", branch.Name }
+            : new[] { "switch", "-c", trimmedName, branch.Name };
+        await RunMutationAsync(arguments, $"已创建并切换到 {trimmedName}。");
+    }
+
+    /// <summary>
+    /// 重命名指定本地分支。
+    /// </summary>
+    /// <param name="branch">需要重命名的本地分支。</param>
+    /// <returns>表示重命名完成的任务。</returns>
+    private async Task RenameBranchAsync(BranchInfo branch)
+    {
+        if (branch.IsRemote)
+        {
+            return;
+        }
+        var name = PromptForText("重命名分支", branch.Name, branch.Name);
+        if (string.IsNullOrWhiteSpace(name) || name.Trim() == branch.Name)
+        {
+            return;
+        }
+        await RunMutationAsync(["branch", "-m", branch.Name, name.Trim()], $"已重命名为 {name.Trim()}。");
+    }
+
+    /// <summary>
+    /// 获取指定分支对应的远程引用。
+    /// </summary>
+    /// <param name="branch">本地或远程分支。</param>
+    /// <returns>表示获取完成的任务。</returns>
+    private async Task FetchBranchAsync(BranchInfo branch)
+    {
+        var remoteParts = branch.IsRemote
+            ? branch.Name.Split('/', 2)
+            : branch.Upstream?.Split('/', 2);
+        if (remoteParts is not { Length: 2 })
+        {
+            await RunMutationAsync(["fetch", "--all", "--prune"], "Fetch 完成。");
+            return;
+        }
+        await RunMutationAsync(["fetch", remoteParts[0], remoteParts[1]], $"已获取 {branch.Name}。");
+    }
+
+    /// <summary>
+    /// 拉取当前本地分支的上游更新。
+    /// </summary>
+    /// <param name="branch">当前本地分支。</param>
+    /// <returns>表示拉取完成的任务。</returns>
+    private async Task PullBranchAsync(BranchInfo branch)
+    {
+        if (!branch.IsCurrent || branch.IsRemote)
+        {
+            return;
+        }
+        await RunMutationAsync(["pull", "--ff-only"], "Pull 完成。");
+    }
+
+    /// <summary>
+    /// 推送指定本地分支到已有上游或首选远程。
+    /// </summary>
+    /// <param name="branch">需要推送的本地分支。</param>
+    /// <returns>表示推送完成的任务。</returns>
+    private async Task PushBranchAsync(BranchInfo branch)
+    {
+        if (branch.IsRemote || SelectedRepository is null)
+        {
+            return;
+        }
+        if (branch.IsCurrent && branch.Upstream is not null)
+        {
+            await RunMutationAsync(["push"], "Push 完成。");
+            return;
+        }
+        var remote = branch.Upstream?.Split('/', 2)[0]
+                     ?? SelectedRepository.RemoteNames.FirstOrDefault(name => name == "origin")
+                     ?? SelectedRepository.RemoteNames.FirstOrDefault();
+        if (remote is null)
+        {
+            ShowError("无法推送分支", "仓库没有可用远程。");
+            return;
+        }
+        await RunMutationAsync(["push", "--set-upstream", remote, branch.Name], $"已推送 {branch.Name}。");
+    }
+
+    /// <summary>
+    /// 将指定分支合并到当前分支，并在执行前确认。
+    /// </summary>
+    /// <param name="branch">需要合并的来源分支。</param>
+    /// <returns>表示合并完成的任务。</returns>
+    private async Task MergeBranchAsync(BranchInfo branch)
+    {
+        await RunMutationAsync(["merge", "--no-edit", branch.Name], $"已合并 {branch.Name}。", true);
+    }
+
+    /// <summary>
+    /// 将当前分支变基到指定分支，并在执行前确认。
+    /// </summary>
+    /// <param name="branch">变基目标分支。</param>
+    /// <returns>表示变基完成的任务。</returns>
+    private async Task RebaseOntoBranchAsync(BranchInfo branch)
+    {
+        await RunMutationAsync(["rebase", branch.Name], $"已变基到 {branch.Name}。", true);
+    }
+
+    /// <summary>
+    /// 从指定分支在用户选择的目录创建 Git 工作树。
+    /// </summary>
+    /// <param name="branch">工作树起点分支。</param>
+    /// <returns>表示工作树创建完成的任务。</returns>
+    private async Task CreateWorktreeAsync(BranchInfo branch)
+    {
+        using var dialog = new System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = $"选择 {branch.Name} 工作树所在目录",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true
+        };
+        if (dialog.ShowDialog() != System.Windows.Forms.DialogResult.OK)
+        {
+            return;
+        }
+        var newBranchName = PromptForText("创建工作树", "可选的新分支名称；留空直接使用所选分支", string.Empty);
+        if (newBranchName is null)
+        {
+            return;
+        }
+        var arguments = new List<string> { "worktree", "add" };
+        if (!string.IsNullOrWhiteSpace(newBranchName))
+        {
+            arguments.AddRange(["-b", newBranchName.Trim()]);
+        }
+        arguments.Add(dialog.SelectedPath);
+        arguments.Add(branch.Name);
+        await RunMutationAsync(arguments, $"已创建工作树 {dialog.SelectedPath}。");
+    }
+
+    /// <summary>
+    /// 切换指定分支的收藏状态并重建分支树。
+    /// </summary>
+    /// <param name="branch">需要切换收藏状态的分支。</param>
+    /// <returns>无返回值。</returns>
+    private void ToggleFavoriteBranch(BranchInfo branch)
+    {
+        var index = _branches.FindIndex(item => item.Id == branch.Id);
+        if (index < 0)
+        {
+            return;
+        }
+        _branches[index] = branch with { IsFavorite = !branch.IsFavorite };
+        BuildReferenceTree(_currentAuthorEmail);
+        SaveUiSettings();
     }
 
     /// <summary>
@@ -1239,6 +1740,94 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
+    /// 为当前提交创建签出、命名、遴选、还原和复制操作菜单。
+    /// </summary>
+    /// <param name="sender">提交列表。</param>
+    /// <param name="e">右键菜单打开事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void CommitList_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        e.Handled = true;
+        if (CommitList.SelectedItem is not CommitInfo commit)
+        {
+            return;
+        }
+        var menu = new ContextMenu { PlacementTarget = CommitList };
+        menu.Items.Add(CreateMenuItem("签出修订", async () => await CheckoutCommitAsync(commit)));
+        menu.Items.Add(CreateMenuItem("从提交新建分支…", async () => await CreateBranchAtCommitAsync(commit)));
+        menu.Items.Add(CreateMenuItem("在提交创建标签…", async () => await CreateTagAtCommitAsync(commit)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateMenuItem("Cherry-pick…", async () => await CherryPickCommitAsync(commit)));
+        menu.Items.Add(CreateMenuItem("Revert…", async () => await RevertCommitAsync(commit)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateMenuItem("复制提交哈希", () => System.Windows.Clipboard.SetText(commit.Hash)));
+        menu.Items.Add(CreateMenuItem("复制提交主题", () => System.Windows.Clipboard.SetText(commit.Subject)));
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 以分离 HEAD 方式签出指定提交。
+    /// </summary>
+    /// <param name="commit">需要签出的提交。</param>
+    /// <returns>表示签出完成的任务。</returns>
+    private async Task CheckoutCommitAsync(CommitInfo commit)
+    {
+        await RunMutationAsync(["switch", "--detach", commit.Hash], $"已签出 {commit.ShortHash}。", true);
+    }
+
+    /// <summary>
+    /// 从指定提交创建并切换到新分支。
+    /// </summary>
+    /// <param name="commit">新分支起点提交。</param>
+    /// <returns>表示创建完成的任务。</returns>
+    private async Task CreateBranchAtCommitAsync(CommitInfo commit)
+    {
+        var name = PromptForText("从提交新建分支", commit.ShortHash, string.Empty);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+        await RunMutationAsync(
+            ["switch", "-c", name.Trim(), commit.Hash],
+            $"已创建并切换到 {name.Trim()}。");
+    }
+
+    /// <summary>
+    /// 在指定提交创建轻量标签。
+    /// </summary>
+    /// <param name="commit">标签指向的提交。</param>
+    /// <returns>表示标签创建完成的任务。</returns>
+    private async Task CreateTagAtCommitAsync(CommitInfo commit)
+    {
+        var name = PromptForText("在提交创建标签", commit.ShortHash, string.Empty);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+        await RunMutationAsync(["tag", name.Trim(), commit.Hash], $"已创建标签 {name.Trim()}。");
+    }
+
+    /// <summary>
+    /// 确认后将指定提交遴选到当前分支。
+    /// </summary>
+    /// <param name="commit">需要遴选的提交。</param>
+    /// <returns>表示遴选完成的任务。</returns>
+    private async Task CherryPickCommitAsync(CommitInfo commit)
+    {
+        await RunMutationAsync(["cherry-pick", commit.Hash], $"已遴选 {commit.ShortHash}。", true);
+    }
+
+    /// <summary>
+    /// 确认后通过新提交还原指定提交。
+    /// </summary>
+    /// <param name="commit">需要还原的提交。</param>
+    /// <returns>表示还原完成的任务。</returns>
+    private async Task RevertCommitAsync(CommitInfo commit)
+    {
+        await RunMutationAsync(["revert", "--no-edit", commit.Hash], $"已还原 {commit.ShortHash}。", true);
+    }
+
+    /// <summary>
     /// 刷新提交过滤器并处理无效正则表达式。
     /// </summary>
     /// <returns>无返回值。</returns>
@@ -1381,22 +1970,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         var colors = isDark
             ? new Dictionary<string, string>
             {
-                ["WindowBackgroundBrush"] = "#09101A",
-                ["WindowWashBrush"] = "#B309101A",
-                ["TitleBarBrush"] = "#F20A0F17",
-                ["TopBarBrush"] = "#E80C111B",
-                ["PanelBackgroundBrush"] = "#E70B0F16",
-                ["PanelStrongBrush"] = "#F0101722",
-                ["PanelRaisedBrush"] = "#F5182130",
-                ["BorderBrush"] = "#263447",
-                ["DividerBrush"] = "#202B3B",
-                ["TextBrush"] = "#E7EDF7",
-                ["MutedTextBrush"] = "#919FAF",
-                ["TertiaryTextBrush"] = "#667588",
+                ["WindowBackgroundBrush"] = "#090D13",
+                ["WindowWashBrush"] = "#AD090D13",
+                ["TitleBarBrush"] = "#F2090D13",
+                ["TopBarBrush"] = "#F00B0F15",
+                ["PanelBackgroundBrush"] = "#F00B0F15",
+                ["PanelStrongBrush"] = "#FA10151D",
+                ["PanelRaisedBrush"] = "#F50C1118",
+                ["BorderBrush"] = "#212B3B",
+                ["DividerBrush"] = "#16FFFFFF",
+                ["TextBrush"] = "#E6EDF7",
+                ["MutedTextBrush"] = "#91A1B8",
+                ["TertiaryTextBrush"] = "#66758C",
                 ["AccentBrush"] = "#599CFF",
-                ["AccentSoftBrush"] = "#253F62",
-                ["SelectionBrush"] = "#314C73",
-                ["HoverBrush"] = "#293A50",
+                ["AccentSoftBrush"] = "#1F4273",
+                ["SelectionBrush"] = "#1F304A",
+                ["HoverBrush"] = "#26364B",
                 ["SuccessBrush"] = "#50D997",
                 ["WarningBrush"] = "#F5BA3D",
                 ["RemoteBrush"] = "#B37DFA",
@@ -1409,27 +1998,27 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             : new Dictionary<string, string>
             {
                 ["WindowBackgroundBrush"] = "#F0F2F7",
-                ["WindowWashBrush"] = "#ADF0F2F7",
+                ["WindowWashBrush"] = "#B8F0F2F7",
                 ["TitleBarBrush"] = "#F4F5FA",
-                ["TopBarBrush"] = "#DCFFFFFF",
-                ["PanelBackgroundBrush"] = "#B8FFFFFF",
-                ["PanelStrongBrush"] = "#D8FFFFFF",
-                ["PanelRaisedBrush"] = "#E8FFFFFF",
-                ["BorderBrush"] = "#CCD2DC",
-                ["DividerBrush"] = "#D9DEE7",
-                ["TextBrush"] = "#151A24",
-                ["MutedTextBrush"] = "#667181",
-                ["TertiaryTextBrush"] = "#929BA8",
-                ["AccentBrush"] = "#1A6FEB",
-                ["AccentSoftBrush"] = "#D6E7FF",
-                ["SelectionBrush"] = "#CFE2FF",
-                ["HoverBrush"] = "#EAF1FA",
-                ["SuccessBrush"] = "#15935B",
-                ["WarningBrush"] = "#B86B06",
+                ["TopBarBrush"] = "#F0F2F7",
+                ["PanelBackgroundBrush"] = "#E8FFFFFF",
+                ["PanelStrongBrush"] = "#FAFFFFFF",
+                ["PanelRaisedBrush"] = "#F5FFFFFF",
+                ["BorderBrush"] = "#C9D1DE",
+                ["DividerBrush"] = "#13000000",
+                ["TextBrush"] = "#141C29",
+                ["MutedTextBrush"] = "#576578",
+                ["TertiaryTextBrush"] = "#7D8A9C",
+                ["AccentBrush"] = "#1A6BEB",
+                ["AccentSoftBrush"] = "#CFE3FF",
+                ["SelectionBrush"] = "#D6E6FC",
+                ["HoverBrush"] = "#E7EDF6",
+                ["SuccessBrush"] = "#149459",
+                ["WarningBrush"] = "#BA730A",
                 ["RemoteBrush"] = "#7847BF",
                 ["GraphOrangeBrush"] = "#E68424",
                 ["GraphMintBrush"] = "#28BFA0",
-                ["DangerBrush"] = "#C9303B",
+                ["DangerBrush"] = "#C92E38",
                 ["TerminalBackgroundBrush"] = "#F7F9FC",
                 ["TerminalTextBrush"] = "#252B36"
             };
@@ -1576,19 +2165,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>无返回值。</returns>
     private void ApplySavedLayout()
     {
-        if (_settings.LayoutVersion < 3)
+        if (_settings.LayoutVersion < 5)
         {
-            _settings.RepositoryPaneWidth = 291;
-            _settings.BranchPaneWidth = 209;
-            _settings.LayoutVersion = 3;
+            _settings.RepositoryPaneWidth = 333;
+            _settings.BranchPaneWidth = 231;
+            _settings.ChangesPaneWidth = 380;
+            _settings.LayoutVersion = 5;
         }
         _lastRepositoryPaneWidth = Math.Clamp(_settings.RepositoryPaneWidth, 160, 480);
         _lastBranchPaneWidth = Math.Clamp(_settings.BranchPaneWidth, 180, 520);
+        _lastChangesPaneWidth = Math.Clamp(_settings.ChangesPaneWidth, 0, 720);
         _isRepositoryPaneCollapsed = _settings.RepositoryPaneCollapsed;
         _isBranchPaneCollapsed = _settings.BranchPaneCollapsed;
         _isTerminalExpanded = _settings.TerminalExpanded;
         ApplyRepositoryPaneState();
         ApplyBranchPaneState();
+        ChangesColumn.Width = new GridLength(_lastChangesPaneWidth);
         ApplyTerminalState();
     }
 
@@ -1606,16 +2198,21 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             _lastBranchPaneWidth = BranchColumn.ActualWidth;
         }
+        if (ChangesColumn.ActualWidth >= 0)
+        {
+            _lastChangesPaneWidth = Math.Clamp(ChangesColumn.ActualWidth, 0, 720);
+        }
         _settings.WorkspacePath = Directory.Exists(WorkspacePath) ? WorkspacePath : _settings.WorkspacePath;
         _settings.Theme = _isDarkTheme ? "dark" : "light";
         _settings.BackgroundOpacity = BackgroundOpacitySlider?.Value ?? _settings.BackgroundOpacity;
         _settings.BackgroundBlur = BackgroundBlurSlider?.Value ?? _settings.BackgroundBlur;
         _settings.RepositoryPaneWidth = _lastRepositoryPaneWidth;
         _settings.BranchPaneWidth = _lastBranchPaneWidth;
+        _settings.ChangesPaneWidth = _lastChangesPaneWidth;
         _settings.RepositoryPaneCollapsed = _isRepositoryPaneCollapsed;
         _settings.BranchPaneCollapsed = _isBranchPaneCollapsed;
         _settings.TerminalExpanded = _isTerminalExpanded;
-        _settings.LayoutVersion = 3;
+        _settings.LayoutVersion = 5;
         _settings.UnfavoriteRepositoryPaths = Repositories
             .Where(repository => !repository.IsFavorite)
             .Select(repository => repository.Path)
@@ -1648,26 +2245,49 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 选择文件变更后异步读取对应的差异文本。
+    /// 选择变更树中的文件后读取对应暂存区或工作区差异。
     /// </summary>
-    /// <param name="sender">文件变更列表。</param>
+    /// <param name="sender">变更树。</param>
     /// <param name="e">选择变化事件参数。</param>
     /// <returns>无返回值。</returns>
-    private async void ChangeList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void ChangeTree_SelectedItemChanged(
+        object sender,
+        RoutedPropertyChangedEventArgs<object> e)
+    {
+        _selectedChangeNode = ChangeTreeView.SelectedItem as ChangeTreeNode;
+        if (_selectedChangeNode?.Change is not WorkingTreeChange change)
+        {
+            return;
+        }
+        await LoadChangeDiffAsync(change, _selectedChangeNode.Scope);
+    }
+
+    /// <summary>
+    /// 读取并显示指定文件在目标 Git 区域中的差异。
+    /// </summary>
+    /// <param name="change">需要预览的文件变更。</param>
+    /// <param name="scope">暂存区或工作区。</param>
+    /// <returns>表示预览加载完成的任务。</returns>
+    private async Task LoadChangeDiffAsync(WorkingTreeChange change, ChangeDiffScope scope)
     {
         var repository = SelectedRepository;
-        if (repository is null || ChangeList.SelectedItem is not WorkingTreeChange change)
+        if (repository is null)
         {
-            DiffText.Text = "选择一个变更以查看 Diff。";
             return;
         }
         _diffSource?.Cancel();
         _diffSource?.Dispose();
         _diffSource = new CancellationTokenSource();
+        SelectedChangePath = change.Path;
+        SelectedChangeStatus = scope == ChangeDiffScope.Staged ? "已暂存" : change.StatusLabel;
         DiffText.Text = "正在读取 Diff……";
         try
         {
-            DiffText.Text = await _gitService.GetDiffAsync(repository.Path, change, _diffSource.Token);
+            DiffText.Text = await _gitService.GetDiffAsync(
+                repository.Path,
+                change,
+                scope,
+                _diffSource.Token);
             if (string.IsNullOrEmpty(DiffText.Text))
             {
                 DiffText.Text = "该文件在当前区域没有可显示的差异。";
@@ -1675,7 +2295,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
-            // 切换文件时忽略上一项的取消结果。
+            // 快速切换文件时忽略上一项预览的取消结果。
         }
         catch (Exception exception)
         {
@@ -1684,61 +2304,431 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 暂存当前选择的文件变更。
+    /// 点击变更树复选框时暂存或取消暂存整个状态组或单个文件。
     /// </summary>
-    /// <param name="sender">暂存按钮。</param>
+    /// <param name="sender">携带变更树节点的复选框。</param>
     /// <param name="e">按钮事件参数。</param>
     /// <returns>无返回值。</returns>
-    private async void Stage_Click(object sender, RoutedEventArgs e)
+    private async void ToggleChangeStage_Click(object sender, RoutedEventArgs e)
     {
-        if (ChangeList.SelectedItem is WorkingTreeChange change)
+        e.Handled = true;
+        if (sender is not CheckBox { CommandParameter: ChangeTreeNode node } || !node.AllowsStaging)
         {
-            await RunMutationAsync(["add", "--", change.Path], $"已暂存 {change.Path}。", false);
+            return;
+        }
+        var paths = EnumerateChangeFiles(node)
+            .Select(change => change.Path)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (paths.Length == 0)
+        {
+            return;
+        }
+        var arguments = node.Scope == ChangeDiffScope.Staged
+            ? new List<string> { "restore", "--staged", "--" }
+            : new List<string> { "add", "--" };
+        arguments.AddRange(paths);
+        var action = node.Scope == ChangeDiffScope.Staged ? "取消暂存" : "暂存";
+        await RunMutationAsync(arguments, $"已{action} {paths.Length} 个文件。", false);
+    }
+
+    /// <summary>
+    /// 递归枚举变更树节点下的全部真实文件。
+    /// </summary>
+    /// <param name="node">状态、目录或文件节点。</param>
+    /// <returns>节点下按树顺序排列的文件变更。</returns>
+    private static IEnumerable<WorkingTreeChange> EnumerateChangeFiles(ChangeTreeNode node)
+    {
+        if (node.Change is not null)
+        {
+            yield return node.Change;
+        }
+        foreach (var child in node.Children)
+        {
+            foreach (var change in EnumerateChangeFiles(child))
+            {
+                yield return change;
+            }
         }
     }
 
     /// <summary>
-    /// 取消暂存当前选择的文件变更。
+    /// 为选中的变更文件打开与 macOS 版一致的操作菜单。
     /// </summary>
-    /// <param name="sender">取消暂存按钮。</param>
+    /// <param name="sender">变更树。</param>
+    /// <param name="e">右键菜单打开事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ChangeTree_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        e.Handled = true;
+        var selectedNode = _selectedChangeNode;
+        if (selectedNode?.Change is not WorkingTreeChange change)
+        {
+            return;
+        }
+        var menu = new ContextMenu { PlacementTarget = ChangeTreeView };
+        menu.Items.Add(CreateMenuItem(
+            selectedNode.Scope == ChangeDiffScope.Staged ? "取消暂存" : "暂存",
+            async () => await ToggleSelectedChangeStageAsync()));
+        menu.Items.Add(CreateMenuItem(
+            "显示差异",
+            async () => await LoadChangeDiffAsync(change, selectedNode.Scope)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateMenuItem(
+            change.IsUntracked || change.IsIgnored ? "永久删除…" : "回滚修改…",
+            async () => await DiscardChangeAsync(change, selectedNode.Scope),
+            selectedNode.Scope == ChangeDiffScope.Unstaged));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateMenuItem("复制相对路径", () => System.Windows.Clipboard.SetText(change.Path)));
+        menu.Items.Add(CreateMenuItem("在资源管理器中显示", () => RevealChangeInExplorer(change)));
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 在资源管理器中选中当前变更文件。
+    /// </summary>
+    /// <param name="change">需要定位的文件变更。</param>
+    /// <returns>无返回值。</returns>
+    private void RevealChangeInExplorer(WorkingTreeChange change)
+    {
+        if (SelectedRepository is null)
+        {
+            return;
+        }
+        var fullPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(SelectedRepository.Path, change.Path));
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "explorer.exe",
+            UseShellExecute = false
+        };
+        startInfo.ArgumentList.Add($"/select,{fullPath}");
+        Process.Start(startInfo);
+    }
+
+    /// <summary>
+    /// 暂存或取消暂存当前选中的单个变更。
+    /// </summary>
+    /// <returns>表示 Git 操作完成的任务。</returns>
+    private async Task ToggleSelectedChangeStageAsync()
+    {
+        if (_selectedChangeNode?.Change is not WorkingTreeChange change)
+        {
+            return;
+        }
+        var arguments = _selectedChangeNode.Scope == ChangeDiffScope.Staged
+            ? new[] { "restore", "--staged", "--", change.Path }
+            : new[] { "add", "--", change.Path };
+        var message = _selectedChangeNode.Scope == ChangeDiffScope.Staged
+            ? $"已取消暂存 {change.Path}。"
+            : $"已暂存 {change.Path}。";
+        await RunMutationAsync(arguments, message, false);
+    }
+
+    /// <summary>
+    /// 重新读取当前选择文件的差异。
+    /// </summary>
+    /// <param name="sender">显示差异按钮。</param>
     /// <param name="e">按钮事件参数。</param>
     /// <returns>无返回值。</returns>
-    private async void Unstage_Click(object sender, RoutedEventArgs e)
+    private async void ShowSelectedDiff_Click(object sender, RoutedEventArgs e)
     {
-        if (ChangeList.SelectedItem is WorkingTreeChange change)
+        if (_selectedChangeNode?.Change is WorkingTreeChange change)
         {
-            await RunMutationAsync(["restore", "--staged", "--", change.Path], $"已取消暂存 {change.Path}。", false);
+            await LoadChangeDiffAsync(change, _selectedChangeNode.Scope);
         }
     }
 
     /// <summary>
-    /// 暂存当前仓库中的全部文件变更。
+    /// 确认后回滚跟踪文件，或永久删除未跟踪和忽略内容。
     /// </summary>
-    /// <param name="sender">全部暂存按钮。</param>
+    /// <param name="sender">撤销修改按钮。</param>
     /// <param name="e">按钮事件参数。</param>
     /// <returns>无返回值。</returns>
-    private async void StageAll_Click(object sender, RoutedEventArgs e) =>
-        await RunMutationAsync(["add", "--all"], "已暂存全部变更。", false);
+    private async void DiscardSelectedChange_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selectedChangeNode?.Change is WorkingTreeChange change)
+        {
+            await DiscardChangeAsync(change, _selectedChangeNode.Scope);
+        }
+    }
 
     /// <summary>
-    /// 使用输入的中文或英文提交信息创建一次 Git 提交。
+    /// 按文件类型执行带二次确认的安全回滚或清理命令。
+    /// </summary>
+    /// <param name="change">需要处理的文件变更。</param>
+    /// <param name="scope">当前选择的差异区域。</param>
+    /// <returns>表示处理完成的任务。</returns>
+    private async Task DiscardChangeAsync(WorkingTreeChange change, ChangeDiffScope scope)
+    {
+        if (scope != ChangeDiffScope.Unstaged)
+        {
+            ShowError("无法回滚", "请先选择工作区中的未暂存修改。");
+            return;
+        }
+        var permanentlyDeletes = change.IsUntracked || change.IsIgnored;
+        var prompt = permanentlyDeletes
+            ? $"{change.Path} 不受 Git 版本管理，将被永久删除且无法恢复。继续吗？"
+            : $"将还原 {change.Path} 的工作区修改。继续吗？";
+        if (System.Windows.MessageBox.Show(
+                this,
+                prompt,
+                permanentlyDeletes ? "永久删除文件" : "撤销文件修改",
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Warning) != MessageBoxResult.OK)
+        {
+            return;
+        }
+        var arguments = change.IsIgnored
+            ? new[] { "clean", "-fdX", "--", change.Path }
+            : change.IsUntracked
+                ? new[] { "clean", "-fd", "--", change.Path }
+                : new[] { "restore", "--", change.Path };
+        await RunMutationAsync(arguments, permanentlyDeletes ? $"已删除 {change.Path}。" : $"已撤销 {change.Path} 的修改。", false);
+    }
+
+    /// <summary>
+    /// 将当前工作区和未跟踪文件搁置到 Git stash。
+    /// </summary>
+    /// <param name="sender">搁置按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private async void StashAllChanges_Click(object sender, RoutedEventArgs e) =>
+        await RunMutationAsync(["stash", "push", "--include-untracked"], "工作区修改已搁置。", false);
+
+    /// <summary>
+    /// 打开与 macOS 版一致的变更分组和忽略文件显示选项。
+    /// </summary>
+    /// <param name="sender">视图选项按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ChangeViewOptions_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu { PlacementTarget = sender as UIElement };
+        menu.Items.Add(new MenuItem { Header = "分组依据", IsEnabled = false });
+        menu.Items.Add(CreateCheckMenuItem(
+            "目录",
+            _settings.GroupChangesByDirectory,
+            isChecked => UpdateChangeGrouping(isChecked, _settings.GroupChangesByModule)));
+        menu.Items.Add(CreateCheckMenuItem(
+            "模块",
+            _settings.GroupChangesByModule,
+            isChecked => UpdateChangeGrouping(_settings.GroupChangesByDirectory, isChecked)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateCheckMenuItem(
+            "忽略的文件",
+            _settings.ShowIgnoredChanges,
+            async isChecked => await UpdateIgnoredChangesAsync(isChecked)));
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 更新目录与模块分组方式并立即重建当前变更树。
+    /// </summary>
+    /// <param name="groupsByDirectory">是否按目录分组。</param>
+    /// <param name="groupsByModule">是否按仓库模块分组。</param>
+    /// <returns>无返回值。</returns>
+    private void UpdateChangeGrouping(bool groupsByDirectory, bool groupsByModule)
+    {
+        _settings.GroupChangesByDirectory = groupsByDirectory;
+        _settings.GroupChangesByModule = groupsByModule;
+        if (SelectedRepository is not null)
+        {
+            BuildChangeTree(SelectedRepository.Name);
+        }
+        SaveUiSettings();
+    }
+
+    /// <summary>
+    /// 更新忽略文件可见性并重新读取当前仓库状态。
+    /// </summary>
+    /// <param name="isVisible">是否显示被 Git 忽略的文件。</param>
+    /// <returns>表示仓库刷新完成的任务。</returns>
+    private async Task UpdateIgnoredChangesAsync(bool isVisible)
+    {
+        _settings.ShowIgnoredChanges = isVisible;
+        SaveUiSettings();
+        if (SelectedRepository is not null)
+        {
+            await LoadSelectedRepositoryAsync();
+        }
+    }
+
+    /// <summary>
+    /// 展开变更树中的全部状态、模块和目录节点。
+    /// </summary>
+    /// <param name="sender">全部展开按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void ExpandAllChanges_Click(object sender, RoutedEventArgs e) => SetChangeTreeExpansion(ChangeTree, true);
+
+    /// <summary>
+    /// 收起变更树中的全部状态、模块和目录节点。
+    /// </summary>
+    /// <param name="sender">全部收起按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void CollapseAllChanges_Click(object sender, RoutedEventArgs e) => SetChangeTreeExpansion(ChangeTree, false);
+
+    /// <summary>
+    /// 递归设置变更树节点的展开状态。
+    /// </summary>
+    /// <param name="nodes">需要更新的变更树节点。</param>
+    /// <param name="isExpanded">目标展开状态。</param>
+    /// <returns>无返回值。</returns>
+    private static void SetChangeTreeExpansion(IEnumerable<ChangeTreeNode> nodes, bool isExpanded)
+    {
+        foreach (var node in nodes)
+        {
+            node.IsExpanded = isExpanded;
+            SetChangeTreeExpansion(node.Children, isExpanded);
+        }
+    }
+
+    /// <summary>
+    /// 打开最近提交消息菜单，并把选择结果填入提交编辑器。
+    /// </summary>
+    /// <param name="sender">提交历史按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private void CommitHistory_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu { PlacementTarget = sender as UIElement };
+        foreach (var commit in Commits.Take(12))
+        {
+            menu.Items.Add(CreateMenuItem(commit.Subject, () => CommitMessageTextBox.Text = commit.Subject));
+        }
+        if (menu.Items.Count == 0)
+        {
+            menu.Items.Add(new MenuItem { Header = "没有可用历史", IsEnabled = false });
+        }
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 创建提交但不自动推送。
     /// </summary>
     /// <param name="sender">提交按钮。</param>
     /// <param name="e">按钮事件参数。</param>
     /// <returns>无返回值。</returns>
-    private async void Commit_Click(object sender, RoutedEventArgs e)
+    private async void Commit_Click(object sender, RoutedEventArgs e) => await CommitAsync(false);
+
+    /// <summary>
+    /// 创建提交并在成功后推送当前分支。
+    /// </summary>
+    /// <param name="sender">提交并推送按钮。</param>
+    /// <param name="e">按钮事件参数。</param>
+    /// <returns>无返回值。</returns>
+    private async void CommitAndPush_Click(object sender, RoutedEventArgs e) => await CommitAsync(true);
+
+    /// <summary>
+    /// 按修正和推送选项执行与 macOS 版一致的提交序列。
+    /// </summary>
+    /// <param name="pushAfter">提交成功后是否立即推送。</param>
+    /// <returns>表示提交和可选推送完成的任务。</returns>
+    private async Task CommitAsync(bool pushAfter)
     {
+        var repository = SelectedRepository;
         var message = CommitMessageTextBox.Text.Trim();
-        if (message.Length == 0)
+        var amend = AmendCommitCheckBox.IsChecked == true;
+        if (message.Length == 0 && !amend)
         {
-            ShowError("无法提交", "请输入提交信息。此项目约定提交信息使用中文。");
+            ShowError("无法提交", "请输入提交信息。");
             return;
         }
-        var succeeded = await RunMutationAsync(["commit", "-m", message], "提交完成。", false);
-        if (succeeded)
+        if (pushAfter && repository?.IsDetached == true)
         {
-            CommitMessageTextBox.Clear();
+            ShowError("无法提交并推送", "Detached HEAD 可以提交，但不能直接推送；请先创建本地分支。");
+            return;
         }
+        var commitArguments = new List<string> { "commit" };
+        if (amend)
+        {
+            commitArguments.Add("--amend");
+        }
+        if (message.Length == 0)
+        {
+            commitArguments.Add("--no-edit");
+        }
+        else
+        {
+            commitArguments.AddRange(["-m", message]);
+        }
+        if (!await RunMutationAsync(commitArguments, "提交完成。", false))
+        {
+            return;
+        }
+        CommitMessageTextBox.Clear();
+        if (!pushAfter || SelectedRepository is null)
+        {
+            return;
+        }
+        var pushArguments = BuildCurrentPushArguments(SelectedRepository, amend);
+        if (pushArguments is null)
+        {
+            return;
+        }
+        await RunMutationAsync(pushArguments, "提交并推送完成。", false);
+    }
+
+    /// <summary>
+    /// 根据当前上游状态生成普通推送或首次设置上游参数。
+    /// </summary>
+    /// <param name="repository">当前仓库摘要。</param>
+    /// <param name="forceWithLease">修正提交后是否使用安全强推。</param>
+    /// <returns>可执行的推送参数；没有远程时返回空值。</returns>
+    private IReadOnlyList<string>? BuildCurrentPushArguments(RepositorySummary repository, bool forceWithLease)
+    {
+        var arguments = new List<string> { "push" };
+        if (forceWithLease)
+        {
+            arguments.Add("--force-with-lease");
+        }
+        if (!string.IsNullOrWhiteSpace(repository.Upstream))
+        {
+            return arguments;
+        }
+        var remote = repository.RemoteNames.FirstOrDefault(name => name == "origin")
+                     ?? repository.RemoteNames.FirstOrDefault();
+        if (remote is null)
+        {
+            ShowError("无法推送", "当前仓库没有可用远程。");
+            return null;
+        }
+        arguments.AddRange(["--set-upstream", remote, repository.Branch]);
+        return arguments;
+    }
+
+    /// <summary>
+    /// 创建统一的原生右键菜单项。
+    /// </summary>
+    /// <param name="header">菜单项标题。</param>
+    /// <param name="action">点击后执行的操作。</param>
+    /// <param name="isEnabled">菜单项是否可用。</param>
+    /// <returns>已绑定点击行为的菜单项。</returns>
+    private static MenuItem CreateMenuItem(string header, Action action, bool isEnabled = true)
+    {
+        var item = new MenuItem { Header = header, IsEnabled = isEnabled };
+        item.Click += (_, _) => action();
+        return item;
+    }
+
+    /// <summary>
+    /// 创建用于视图偏好的原生勾选菜单项。
+    /// </summary>
+    /// <param name="header">菜单项标题。</param>
+    /// <param name="isChecked">当前勾选状态。</param>
+    /// <param name="onChanged">用户切换后接收新状态的操作。</param>
+    /// <returns>已绑定切换行为的菜单项。</returns>
+    private static MenuItem CreateCheckMenuItem(string header, bool isChecked, Action<bool> onChanged)
+    {
+        var item = new MenuItem
+        {
+            Header = header,
+            IsCheckable = true,
+            IsChecked = isChecked
+        };
+        item.Click += (_, _) => onChanged(item.IsChecked);
+        return item;
     }
 
     /// <summary>
@@ -1978,6 +2968,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         Changes.Clear();
         Commits.Clear();
         ReferenceTree.Clear();
+        ChangeTree.Clear();
+        _selectedChangeNode = null;
+        AuthorDisplay = "未配置 Git 作者";
+        SelectedChangePath = "Diff 预览";
+        SelectedChangeStatus = string.Empty;
+        CleanWorkspacePanel.Visibility = Visibility.Visible;
+        ChangeTreeView.Visibility = Visibility.Collapsed;
         DiffText.Text = "选择一个变更以查看 Diff。";
     }
 

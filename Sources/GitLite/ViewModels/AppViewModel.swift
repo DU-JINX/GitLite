@@ -1022,6 +1022,28 @@ final class AppViewModel: ObservableObject {
         runAndRefresh(arguments: ["merge", "--no-edit", branch.name])
     }
 
+    /// 中止当前仓库尚未结束的 Git 操作。
+    ///
+    /// - Returns: 无返回值；没有进行中操作时显示真实状态错误。
+    func abortCurrentRepositoryOperation() {
+        guard let operationState = selectedRepository?.operationState else {
+            errorMessage = "当前仓库没有可中止的 Git 操作。"
+            return
+        }
+        let arguments: [String]
+        switch operationState {
+        case .merge:
+            arguments = ["merge", "--abort"]
+        case .rebase:
+            arguments = ["rebase", "--abort"]
+        case .cherryPick:
+            arguments = ["cherry-pick", "--abort"]
+        case .revert:
+            arguments = ["revert", "--abort"]
+        }
+        runAndRefresh(arguments: arguments)
+    }
+
     /// 将当前分支变基到指定分支。
     ///
     /// - Parameter branch: 变基目标分支。

@@ -101,13 +101,15 @@ public sealed class GitService
     /// </summary>
     /// <param name="repositoryPath">Git 仓库根目录。</param>
     /// <param name="cancellationToken">用于中止读取的取消令牌。</param>
+    /// <param name="includeIgnored">是否读取被忽略的文件。</param>
     /// <returns>工作区变更、分支和最近提交组成的详情对象。</returns>
     public async Task<RepositoryDetails> GetDetailsAsync(
         string repositoryPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool includeIgnored = false)
     {
         var summaryTask = GetSummaryAsync(repositoryPath, cancellationToken);
-        var changesTask = GetChangesAsync(repositoryPath, cancellationToken);
+        var changesTask = GetChangesAsync(repositoryPath, cancellationToken, includeIgnored);
         var branchesTask = GetBranchesAsync(repositoryPath, cancellationToken);
         var tagsTask = GetTagsAsync(repositoryPath, cancellationToken);
         var commitsTask = GetCommitsAsync(repositoryPath, 250, cancellationToken);
@@ -136,14 +138,27 @@ public sealed class GitService
     /// </summary>
     /// <param name="repositoryPath">Git 仓库根目录。</param>
     /// <param name="cancellationToken">用于中止读取的取消令牌。</param>
+    /// <param name="includeIgnored">是否让 Git 返回被忽略的文件。</param>
     /// <returns>按路径排序的变更列表。</returns>
     public async Task<IReadOnlyList<WorkingTreeChange>> GetChangesAsync(
         string repositoryPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool includeIgnored = false)
     {
+        var arguments = new List<string>
+        {
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all"
+        };
+        if (includeIgnored)
+        {
+            arguments.Add("--ignored=matching");
+        }
         var result = await RunAsync(
             repositoryPath,
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            arguments,
             cancellationToken);
         EnsureSuccess(result);
         return ParseChanges(result.StandardOutput);
@@ -382,11 +397,13 @@ public sealed class GitService
     /// </summary>
     /// <param name="repositoryPath">Git 仓库根目录。</param>
     /// <param name="change">需要查看的文件变更。</param>
+    /// <param name="scope">读取暂存区还是工作区差异。</param>
     /// <param name="cancellationToken">用于中止读取的取消令牌。</param>
     /// <returns>最多约两百万字符的 Diff 文本。</returns>
     public async Task<string> GetDiffAsync(
         string repositoryPath,
         WorkingTreeChange change,
+        ChangeDiffScope scope = ChangeDiffScope.Unstaged,
         CancellationToken cancellationToken = default)
     {
         if (change.IsUntracked)
@@ -408,7 +425,7 @@ public sealed class GitService
         }
 
         var arguments = new List<string> { "diff", "--no-ext-diff", "--no-color" };
-        if (change.HasStagedChanges)
+        if (scope == ChangeDiffScope.Staged)
         {
             arguments.Add("--cached");
         }

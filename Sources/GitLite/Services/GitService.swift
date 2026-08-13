@@ -61,12 +61,17 @@ struct GitService: Sendable {
             repositoryURL: repositoryURL
         )
 
-        // 4. 统计真实工作区变更并返回概要；与详情页使用同一套
-        //    porcelain 解析规则，保证角标数字和变更列表一致。
-        let changedFiles = try await Self.readChanges(
+        // 4. 并发读取真实工作区与未完成 Git 操作；工作区与详情页使用同一套
+        //    porcelain 解析规则，保证变更、冲突角标和文件列表一致。
+        async let changesTask = Self.readChanges(
             repositoryURL: repositoryURL,
             includeIgnored: false
-        ).count
+        )
+        async let operationStateTask = Self.readOperationState(
+            repositoryURL: repositoryURL
+        )
+        let changes = try await changesTask
+        let operationState = try await operationStateTask
         let normalizedRoot = URL(fileURLWithPath: rootPath).standardizedFileURL
         return RepositorySummary(
             id: normalizedRoot.path,
@@ -77,10 +82,87 @@ struct GitService: Sendable {
             remoteNames: remoteNames,
             ahead: counts.ahead,
             behind: counts.behind,
-            changedFiles: changedFiles,
+            changedFiles: changes.count,
+            conflictedFiles: changes.lazy.filter(\.isConflicted).count,
+            operationState: operationState,
             isDetached: isDetached,
             hasCommits: hasCommits
         )
+    }
+
+    /// 读取仓库中尚未结束的 Git 操作。
+    ///
+    /// - Parameter repositoryURL: Git 仓库目录。
+    /// - Returns: Merge、Rebase、Cherry-pick 或 Revert 状态；普通状态返回空。
+    private static func readOperationState(
+        repositoryURL: URL
+    ) async throws -> RepositoryOperationState? {
+        // 1. MERGE_HEAD 是合并流程尚未提交或尚未解决冲突的权威标记。
+        if await referenceExists("MERGE_HEAD", repositoryURL: repositoryURL) {
+            return .merge
+        }
+
+        // 2. Rebase 使用目录记录进度，必须通过 git-path 解析，
+        //    才能兼容 .git 为文件的 Worktree 仓库。
+        let hasMergeRebase = try await gitPathExists(
+            "rebase-merge",
+            repositoryURL: repositoryURL
+        )
+        let hasApplyRebase = try await gitPathExists(
+            "rebase-apply",
+            repositoryURL: repositoryURL
+        )
+        if hasMergeRebase || hasApplyRebase {
+            return .rebase
+        }
+
+        // 3. 单次或序列 Cherry-pick 停顿时会保留 CHERRY_PICK_HEAD。
+        if await referenceExists("CHERRY_PICK_HEAD", repositoryURL: repositoryURL) {
+            return .cherryPick
+        }
+
+        // 4. Revert 停顿时会保留 REVERT_HEAD；其余情况即为普通状态。
+        if await referenceExists("REVERT_HEAD", repositoryURL: repositoryURL) {
+            return .revert
+        }
+        return nil
+    }
+
+    /// 判断指定伪引用是否存在。
+    ///
+    /// - Parameters:
+    ///   - reference: 需要验证的 Git 伪引用名称。
+    ///   - repositoryURL: Git 仓库目录。
+    /// - Returns: 引用存在且可解析时返回 `true`。
+    private static func referenceExists(
+        _ reference: String,
+        repositoryURL: URL
+    ) async -> Bool {
+        await execute(
+            arguments: ["rev-parse", "--verify", "--quiet", reference],
+            in: repositoryURL
+        ).exitCode == 0
+    }
+
+    /// 判断 Git 管理目录中的操作状态路径是否存在。
+    ///
+    /// - Parameters:
+    ///   - path: 传给 `git rev-parse --git-path` 的相对状态路径。
+    ///   - repositoryURL: Git 仓库目录。
+    /// - Returns: 解析后的文件或目录真实存在时返回 `true`。
+    private static func gitPathExists(
+        _ path: String,
+        repositoryURL: URL
+    ) async throws -> Bool {
+        let output = try requireSuccess(
+            await execute(
+                arguments: ["rev-parse", "--git-path", path],
+                in: repositoryURL
+            )
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedURL = URL(fileURLWithPath: output, relativeTo: repositoryURL)
+            .standardizedFileURL
+        return FileManager.default.fileExists(atPath: resolvedURL.path)
     }
 
     /// 读取所选仓库的分支、提交、身份和文件变更。

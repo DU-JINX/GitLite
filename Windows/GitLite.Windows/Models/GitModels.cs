@@ -67,6 +67,80 @@ public sealed record WorkingTreeChange(
 }
 
 /// <summary>
+/// 变更预览读取暂存区还是工作区内容。
+/// </summary>
+public enum ChangeDiffScope
+{
+    Staged,
+    Unstaged
+}
+
+/// <summary>
+/// macOS 变更工具窗中的状态、模块、目录和文件节点种类。
+/// </summary>
+public enum ChangeTreeNodeKind
+{
+    Section,
+    Module,
+    Folder,
+    File
+}
+
+/// <summary>
+/// 可展开的工作区变更树节点。
+/// </summary>
+public sealed class ChangeTreeNode : INotifyPropertyChanged
+{
+    private bool _isExpanded = true;
+    private bool _isSelected;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string Id { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public string SecondaryText { get; init; } = string.Empty;
+    public ChangeTreeNodeKind Kind { get; init; }
+    public ChangeDiffScope Scope { get; init; }
+    public WorkingTreeChange? Change { get; init; }
+    public bool AllowsStaging { get; init; }
+    public bool IsChecked { get; init; }
+    public bool IsConflict { get; init; }
+    public ObservableCollection<ChangeTreeNode> Children { get; } = [];
+    public bool IsFile => Kind == ChangeTreeNodeKind.File;
+    public bool IsSection => Kind == ChangeTreeNodeKind.Section;
+    public bool IsFolder => Kind is ChangeTreeNodeKind.Module or ChangeTreeNodeKind.Folder;
+    public bool CanToggleStaging => AllowsStaging && (IsSection || IsFile);
+
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set
+        {
+            if (_isExpanded == value)
+            {
+                return;
+            }
+            _isExpanded = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsExpanded)));
+        }
+    }
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value)
+            {
+                return;
+            }
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+        }
+    }
+}
+
+/// <summary>
 /// Git 本地或远程分支信息。
 /// </summary>
 public sealed record BranchInfo(
@@ -197,7 +271,11 @@ public sealed class ReferenceTreeNode : INotifyPropertyChanged
     public bool IsCurrent => Branch?.IsCurrent == true;
     public bool IsRemote => Branch?.IsRemote == true;
     public bool IsFavorite => Branch?.IsFavorite == true;
-    public string SecondaryText => Branch?.StatusText ?? string.Empty;
+    public int Ahead => Branch?.Ahead ?? 0;
+    public int Behind => Branch?.Behind ?? 0;
+    public bool HasIncoming => Behind > 0;
+    public bool HasOutgoing => Ahead > 0;
+    public bool HasNoUpstream => Branch is { IsRemote: false, Upstream: null, Ahead: 0, Behind: 0 };
     public bool CanSelect => Kind is ReferenceNodeKind.Branch or ReferenceNodeKind.Tag;
     public bool IsExpanded
     {

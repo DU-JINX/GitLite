@@ -682,6 +682,7 @@ private struct IdeaChangeSection: Identifiable {
     let icon: String
     let scope: ChangeDiffScope
     let changes: [WorkingTreeChange]
+    let allowsStaging: Bool
 }
 
 /// 构建目录树时使用的文件路径条目。
@@ -715,11 +716,12 @@ private struct CompactChangesScreen: View {
         .directory, .module
     ]
     @State private var expandedSectionIDs: Set<String> = [
-        "staged", "changed", "untracked", "ignored"
+        "conflicts", "staged", "changed", "untracked", "ignored"
     ]
     @State private var collapsedChangeGroupIDs: Set<String> = []
     @State private var amendCommit = false
     @State private var discardCandidate: WorkingTreeChange?
+    @State private var showsAbortOperationConfirmation = false
     /// 用户分组选择的持久化形式；页签切换会销毁视图，@State 无法保留。
     @AppStorage("changesGroupingModes") private var storedGroupingModesRaw = "directory,module"
     /// 分组选择所属的仓库；切换到新仓库时重新应用默认分组。
@@ -730,12 +732,18 @@ private struct CompactChangesScreen: View {
         .object(forKey: "changesPaneWidth") as? Double ?? 380.0
 
     private var sections: [IdeaChangeSection] {
-        // 单次遍历完成四类分桶；一个文件可以同时出现在暂存与更改分组。
+        // 单次遍历完成五类分桶；冲突文件独占 IDEA 风格合并冲突分组，
+        // 其余文件仍可同时出现在暂存与更改分组。
+        var conflicts: [WorkingTreeChange] = []
         var staged: [WorkingTreeChange] = []
         var changed: [WorkingTreeChange] = []
         var untracked: [WorkingTreeChange] = []
         var ignored: [WorkingTreeChange] = []
         for change in model.filteredChanges {
+            if change.isConflicted {
+                conflicts.append(change)
+                continue
+            }
             if change.hasStagedChanges {
                 staged.append(change)
             }
@@ -749,39 +757,53 @@ private struct CompactChangesScreen: View {
         }
         let candidates = [
             IdeaChangeSection(
+                id: "conflicts",
+                title: "合并冲突",
+                icon: "exclamationmark.triangle.fill",
+                scope: .unstaged,
+                changes: conflicts,
+                allowsStaging: false
+            ),
+            IdeaChangeSection(
                 id: "staged",
                 title: "已暂存",
                 icon: "checkmark.circle",
                 scope: .staged,
-                changes: staged
+                changes: staged,
+                allowsStaging: true
             ),
             IdeaChangeSection(
                 id: "changed",
                 title: "更改",
                 icon: "pencil",
                 scope: .unstaged,
-                changes: changed
+                changes: changed,
+                allowsStaging: true
             ),
             IdeaChangeSection(
                 id: "untracked",
                 title: "未进行版本管理的文件",
                 icon: "questionmark.circle",
                 scope: .unstaged,
-                changes: untracked
+                changes: untracked,
+                allowsStaging: true
             ),
             IdeaChangeSection(
                 id: "ignored",
                 title: "忽略的文件",
                 icon: "eye.slash",
                 scope: .unstaged,
-                changes: ignored
+                changes: ignored,
+                allowsStaging: true
             )
         ]
         return candidates.filter { !$0.changes.isEmpty }
     }
 
     private var stagedCount: Int {
-        model.details?.changes.lazy.filter(\.hasStagedChanges).count ?? 0
+        model.details?.changes.lazy.filter {
+            $0.hasStagedChanges && !$0.isConflicted
+        }.count ?? 0
     }
 
     var body: some View {
@@ -862,6 +884,17 @@ private struct CompactChangesScreen: View {
                     : "\(change.path) 的工作区修改将被还原。"
             )
         }
+        .alert(
+            "中止当前 Git 操作？",
+            isPresented: $showsAbortOperationConfirmation
+        ) {
+            Button("取消", role: .cancel) {}
+            Button("中止操作", role: .destructive) {
+                model.abortCurrentRepositoryOperation()
+            }
+        } message: {
+            Text("Git 将尝试恢复到当前操作开始前的仓库状态。")
+        }
         .onAppear(perform: enableDefaultGrouping)
         .onChange(of: repository.id) { _, _ in
             enableDefaultGrouping()
@@ -927,10 +960,11 @@ private struct CompactChangesScreen: View {
             }
             ideaToolbarButton(
                 icon: "arrow.uturn.backward",
-                help: "回滚选中修改",
+                help: "撤销选中修改",
                 palette: palette
             ) {
-                if model.selectedChangeDiffScope == .unstaged {
+                if model.selectedChangeDiffScope == .unstaged,
+                   model.selectedChange?.isConflicted == false {
                     discardCandidate = model.selectedChange
                 }
             }
@@ -949,6 +983,27 @@ private struct CompactChangesScreen: View {
                 palette: palette
             ) {
                 model.stashAllChanges()
+            }
+
+            if repository.operationState != nil {
+                if let conflict = model.details?.changes.first(where: \.isConflicted) {
+                    ideaToolbarButton(
+                        icon: "exclamationmark.triangle.fill",
+                        help: "查看第一个合并冲突",
+                        palette: palette,
+                        color: palette.warning
+                    ) {
+                        model.selectChange(conflict, scope: .unstaged)
+                    }
+                }
+                ideaToolbarButton(
+                    icon: "xmark.octagon",
+                    help: "中止当前 Git 操作",
+                    palette: palette,
+                    color: palette.danger
+                ) {
+                    showsAbortOperationConfirmation = true
+                }
             }
 
             Menu {
@@ -1017,18 +1072,20 @@ private struct CompactChangesScreen: View {
     ///   - icon: SF Symbols 名称。
     ///   - help: 悬浮说明。
     ///   - palette: 当前主题颜色。
+    ///   - color: 可选语义前景色；为空时使用次要文字色。
     ///   - action: 点击后执行的操作。
     /// - Returns: 紧凑图标按钮。
     private func ideaToolbarButton(
         icon: String,
         help: String,
         palette: ThemePalette,
+        color: Color? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 13))
-                .foregroundStyle(palette.secondaryText)
+                .foregroundStyle(color ?? palette.secondaryText)
                 .frame(width: 26, height: 26)
                 .contentShape(Rectangle())
         }
@@ -1117,28 +1174,37 @@ private struct CompactChangesScreen: View {
                 }
                 .buttonStyle(.plain)
 
-                Button {
-                    toggleStage(for: section)
-                } label: {
-                    Image(
-                        systemName: section.scope == .staged
-                            ? "checkmark.square.fill"
-                            : "square"
-                    )
-                    .font(.system(size: 14))
-                    .foregroundStyle(
-                        section.scope == .staged ? palette.accent : palette.tertiaryText
-                    )
+                if section.allowsStaging {
+                    Button {
+                        toggleStage(for: section)
+                    } label: {
+                        Image(
+                            systemName: section.scope == .staged
+                                ? "checkmark.square.fill"
+                                : "square"
+                        )
+                        .font(.system(size: 14))
+                        .foregroundStyle(
+                            section.scope == .staged ? palette.accent : palette.tertiaryText
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(section.scope == .staged ? "取消暂存此组" : "暂存此组")
+                } else {
+                    Color.clear
+                        .frame(width: 14, height: 14)
                 }
-                .buttonStyle(.plain)
-                .help(section.scope == .staged ? "取消暂存此组" : "暂存此组")
 
                 Image(systemName: section.icon)
                     .font(.system(size: 12))
-                    .foregroundStyle(palette.secondaryText)
+                    .foregroundStyle(
+                        section.allowsStaging ? palette.secondaryText : palette.danger
+                    )
                 Text(section.title)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.primaryText)
+                    .foregroundStyle(
+                        section.allowsStaging ? palette.primaryText : palette.danger
+                    )
                     .lineLimit(1)
                 Text("\(section.changes.count) 个文件")
                     .font(.system(size: 12))
@@ -1464,6 +1530,7 @@ private struct CompactChangesScreen: View {
             change: change,
             scope: section.scope,
             isChecked: section.scope == .staged,
+            allowsStaging: section.allowsStaging,
             isSelected: change.id == model.selectedChangeID
                 && section.scope == model.selectedChangeDiffScope,
             indentation: indentation,
@@ -1472,7 +1539,9 @@ private struct CompactChangesScreen: View {
                 model.selectChange(change, scope: section.scope)
             },
             onToggleStage: {
-                if section.scope == .staged {
+                if !section.allowsStaging {
+                    return
+                } else if section.scope == .staged {
                     model.unstage(change)
                 } else {
                     model.stage(change)
@@ -1501,6 +1570,9 @@ private struct CompactChangesScreen: View {
     /// - Parameter section: 用户点击勾选框的状态分组。
     /// - Returns: 无返回值。
     private func toggleStage(for section: IdeaChangeSection) {
+        guard section.allowsStaging else {
+            return
+        }
         if section.scope == .staged {
             model.unstage(section.changes)
         } else {
@@ -1599,6 +1671,7 @@ private struct CompactChangesScreen: View {
             && (!model.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || amendCommit)
             && !model.isRunningCommand
+            && repository.conflictedFiles == 0
     }
 
     private var authorText: String {
@@ -1639,12 +1712,26 @@ private struct CompactWorkspaceTabs<Actions: View>: View {
                         if tab == .changes,
                            let count = model.details?.changes.count,
                            count > 0 {
-                            Text("\(count)")
+                            let conflictedFiles = model.selectedRepository?.conflictedFiles ?? 0
+                            Text(
+                                conflictedFiles > 0
+                                    ? "\(conflictedFiles) 冲突"
+                                    : "\(count)"
+                            )
                                 .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(palette.warning)
+                                .foregroundStyle(
+                                    conflictedFiles > 0
+                                        ? palette.danger
+                                        : palette.warning
+                                )
                                 .padding(.horizontal, 6)
                                 .frame(height: 20)
-                                .background(palette.warning.opacity(0.15))
+                                .background(
+                                    (conflictedFiles > 0
+                                        ? palette.danger
+                                        : palette.warning)
+                                        .opacity(0.15)
+                                )
                                 .clipShape(Capsule())
                         }
                     }
@@ -2305,6 +2392,7 @@ private struct CompactIdeaChangeRow: View {
     let change: WorkingTreeChange
     let scope: ChangeDiffScope
     let isChecked: Bool
+    let allowsStaging: Bool
     let isSelected: Bool
     let indentation: CGFloat
     let showsParentPath: Bool
@@ -2317,13 +2405,20 @@ private struct CompactIdeaChangeRow: View {
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
         HStack(spacing: 6) {
-            Button(action: onToggleStage) {
-                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+            if allowsStaging {
+                Button(action: onToggleStage) {
+                    Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 14))
+                        .foregroundStyle(isChecked ? palette.accent : palette.tertiaryText)
+                }
+                .buttonStyle(.plain)
+                .help(isChecked ? "取消暂存" : "暂存文件")
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 14))
-                    .foregroundStyle(isChecked ? palette.accent : palette.tertiaryText)
+                    .foregroundStyle(palette.danger)
+                    .frame(width: 14)
             }
-            .buttonStyle(.plain)
-            .help(isChecked ? "取消暂存" : "暂存文件")
 
             Button(action: onSelect) {
                 HStack(spacing: 6) {
@@ -2355,8 +2450,10 @@ private struct CompactIdeaChangeRow: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .contextMenu {
-            Button(isChecked ? "取消暂存" : "暂存文件") {
-                onToggleStage()
+            if allowsStaging {
+                Button(isChecked ? "取消暂存" : "暂存文件") {
+                    onToggleStage()
+                }
             }
             Button("显示差异") {
                 onSelect()
@@ -2364,7 +2461,7 @@ private struct CompactIdeaChangeRow: View {
             Button("复制相对路径") {
                 copyPath()
             }
-            if scope == .unstaged && !change.isIgnored {
+            if scope == .unstaged && !change.isIgnored && !change.isConflicted {
                 Divider()
                 Button("回滚…", role: .destructive) {
                     onDiscard()
@@ -2403,6 +2500,9 @@ private struct CompactIdeaChangeRow: View {
     /// - Parameter palette: 当前主题颜色。
     /// - Returns: 文件状态对应的颜色。
     private func statusColor(palette: ThemePalette) -> Color {
+        if change.isConflicted {
+            return palette.danger
+        }
         if change.isIgnored {
             return palette.tertiaryText
         }
@@ -2441,22 +2541,32 @@ private struct CompactDiffHeader: View {
                 Text(URL(fileURLWithPath: change.path).lastPathComponent)
                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.primaryText)
-                Text(model.selectedChangeDiffScope == .staged ? "暂存区" : change.statusText)
+                Text(
+                    change.isConflicted
+                        ? "合并冲突"
+                        : model.selectedChangeDiffScope == .staged
+                            ? "暂存区"
+                            : change.statusText
+                )
                     .font(.system(size: 12))
-                    .foregroundStyle(palette.secondaryText)
+                    .foregroundStyle(
+                        change.isConflicted ? palette.danger : palette.secondaryText
+                    )
                 Spacer()
-                Button {
-                    if model.selectedChangeDiffScope == .staged {
-                        model.unstage(change)
-                    } else {
-                        model.stage(change)
+                if !change.isConflicted {
+                    Button {
+                        if model.selectedChangeDiffScope == .staged {
+                            model.unstage(change)
+                        } else {
+                            model.stage(change)
+                        }
+                    } label: {
+                        Text(model.selectedChangeDiffScope == .staged ? "取消暂存" : "暂存")
                     }
-                } label: {
-                    Text(model.selectedChangeDiffScope == .staged ? "取消暂存" : "暂存")
+                    .font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.accent)
                 }
-                .font(.system(size: 12, weight: .semibold))
-                .buttonStyle(.plain)
-                .foregroundStyle(palette.accent)
             } else {
                 Spacer()
             }

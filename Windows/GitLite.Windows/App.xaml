@@ -7,28 +7,28 @@
         <BooleanToVisibilityConverter x:Key="BoolToVisibilityConverter" />
 
         <!-- 默认采用与 macOS 版一致的明亮、半透明工作台配色。 -->
-        <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#EDF0F5" />
-        <SolidColorBrush x:Key="WindowWashBrush" Color="#B8EDF0F5" />
+        <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#F0F2F7" />
+        <SolidColorBrush x:Key="WindowWashBrush" Color="#B8F0F2F7" />
         <SolidColorBrush x:Key="TitleBarBrush" Color="#F4F5FA" />
         <SolidColorBrush x:Key="TopBarBrush" Color="#F5FFFFFF" />
         <SolidColorBrush x:Key="PanelBackgroundBrush" Color="#E8FFFFFF" />
-        <SolidColorBrush x:Key="PanelStrongBrush" Color="#F8FFFFFF" />
+        <SolidColorBrush x:Key="PanelStrongBrush" Color="#FAFFFFFF" />
         <SolidColorBrush x:Key="PanelRaisedBrush" Color="#FFFFFFFF" />
-        <SolidColorBrush x:Key="BorderBrush" Color="#CCD2DC" />
-        <SolidColorBrush x:Key="DividerBrush" Color="#D9DEE7" />
-        <SolidColorBrush x:Key="TextBrush" Color="#151A24" />
-        <SolidColorBrush x:Key="MutedTextBrush" Color="#667181" />
-        <SolidColorBrush x:Key="TertiaryTextBrush" Color="#929BA8" />
-        <SolidColorBrush x:Key="AccentBrush" Color="#1A6FEB" />
-        <SolidColorBrush x:Key="AccentSoftBrush" Color="#D6E7FF" />
-        <SolidColorBrush x:Key="SelectionBrush" Color="#CFE2FF" />
-        <SolidColorBrush x:Key="HoverBrush" Color="#EAF1FA" />
-        <SolidColorBrush x:Key="SuccessBrush" Color="#15935B" />
-        <SolidColorBrush x:Key="WarningBrush" Color="#B86B06" />
+        <SolidColorBrush x:Key="BorderBrush" Color="#C9D1DE" />
+        <SolidColorBrush x:Key="DividerBrush" Color="#13000000" />
+        <SolidColorBrush x:Key="TextBrush" Color="#141C29" />
+        <SolidColorBrush x:Key="MutedTextBrush" Color="#576578" />
+        <SolidColorBrush x:Key="TertiaryTextBrush" Color="#7D8A9C" />
+        <SolidColorBrush x:Key="AccentBrush" Color="#1A6BEB" />
+        <SolidColorBrush x:Key="AccentSoftBrush" Color="#CFE3FF" />
+        <SolidColorBrush x:Key="SelectionBrush" Color="#D6E6FC" />
+        <SolidColorBrush x:Key="HoverBrush" Color="#E7EDF6" />
+        <SolidColorBrush x:Key="SuccessBrush" Color="#149459" />
+        <SolidColorBrush x:Key="WarningBrush" Color="#BA730A" />
         <SolidColorBrush x:Key="RemoteBrush" Color="#7847BF" />
         <SolidColorBrush x:Key="GraphOrangeBrush" Color="#E68424" />
         <SolidColorBrush x:Key="GraphMintBrush" Color="#28BFA0" />
-        <SolidColorBrush x:Key="DangerBrush" Color="#C9303B" />
+        <SolidColorBrush x:Key="DangerBrush" Color="#C92E38" />
         <SolidColorBrush x:Key="TerminalBackgroundBrush" Color="#F7F9FC" />
         <SolidColorBrush x:Key="TerminalTextBrush" Color="#252B36" />
 
@@ -38,6 +38,7 @@
             <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI" />
             <Setter Property="TextOptions.TextFormattingMode" Value="Display" />
             <Setter Property="TextOptions.TextRenderingMode" Value="ClearType" />
+            <Setter Property="TextOptions.TextHintingMode" Value="Fixed" />
         </Style>
 
         <Style TargetType="Button">

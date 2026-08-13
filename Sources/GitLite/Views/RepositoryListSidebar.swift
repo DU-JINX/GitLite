@@ -380,6 +380,13 @@ private struct RepositoryListRow: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 3) {
+                    if let operationState = repository.operationState {
+                        StatusIcon(
+                            systemName: "exclamationmark.triangle.fill",
+                            color: palette.warning,
+                            helpText: operationHelpText(operationState)
+                        )
+                    }
                     if repository.changedFiles > 0 {
                         IdeaStatusIcon(
                             kind: .modified,
@@ -452,6 +459,20 @@ private struct RepositoryListRow: View {
                 ])
             }
         }
+    }
+
+    /// 生成仓库列表中未完成 Git 操作的悬浮说明。
+    ///
+    /// - Parameter operationState: 仓库当前未结束的 Git 操作。
+    /// - Returns: 包含当前分支和可选冲突数量的状态说明。
+    private func operationHelpText(
+        _ operationState: RepositoryOperationState
+    ) -> String {
+        let status = operationState.statusText(currentBranch: repository.currentBranch)
+        guard repository.conflictedFiles > 0 else {
+            return status
+        }
+        return "\(status) · \(repository.conflictedFiles) 个冲突"
     }
 
     /// 根据仓库同步状态返回语义颜色。

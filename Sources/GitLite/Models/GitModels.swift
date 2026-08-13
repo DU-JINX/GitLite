@@ -116,6 +116,31 @@ enum GitLogSortOrder: String, CaseIterable, Identifiable {
     }
 }
 
+/// 表示仓库中尚未结束的 Git 操作。
+enum RepositoryOperationState: String, Hashable, Sendable {
+    case merge
+    case rebase
+    case cherryPick
+    case revert
+
+    /// 生成适合放在仓库状态区的操作说明。
+    ///
+    /// - Parameter currentBranch: 当前仓库分支。
+    /// - Returns: 包含当前分支的中文操作状态。
+    func statusText(currentBranch: String) -> String {
+        switch self {
+        case .merge:
+            return "正在合并 \(currentBranch)"
+        case .rebase:
+            return "正在变基 \(currentBranch)"
+        case .cherryPick:
+            return "正在遴选提交到 \(currentBranch)"
+        case .revert:
+            return "正在还原提交到 \(currentBranch)"
+        }
+    }
+}
+
 /// 表示 Git 仓库的轻量概要信息。
 struct RepositorySummary: Identifiable, Hashable, Sendable {
     let id: String
@@ -127,6 +152,8 @@ struct RepositorySummary: Identifiable, Hashable, Sendable {
     let ahead: Int
     let behind: Int
     let changedFiles: Int
+    let conflictedFiles: Int
+    let operationState: RepositoryOperationState?
     let isDetached: Bool
     let hasCommits: Bool
 

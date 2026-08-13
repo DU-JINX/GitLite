@@ -157,8 +157,9 @@ public sealed class WorkspaceService
         public string? BackgroundPath { get; set; }
         public double BackgroundOpacity { get; set; } = 0.58;
         public double BackgroundBlur { get; set; } = 0;
-        public double RepositoryPaneWidth { get; set; } = 291;
-        public double BranchPaneWidth { get; set; } = 209;
+        public double RepositoryPaneWidth { get; set; } = 333;
+        public double BranchPaneWidth { get; set; } = 231;
+        public double ChangesPaneWidth { get; set; } = 380;
         public bool RepositoryPaneCollapsed { get; set; }
         public bool BranchPaneCollapsed { get; set; }
         public bool TerminalExpanded { get; set; }
@@ -167,5 +168,8 @@ public sealed class WorkspaceService
         public string[] FavoriteBranchIds { get; set; } = [];
         public bool GroupBranchesByDirectory { get; set; } = true;
         public bool ShowTags { get; set; } = true;
+        public bool GroupChangesByDirectory { get; set; } = true;
+        public bool GroupChangesByModule { get; set; } = true;
+        public bool ShowIgnoredChanges { get; set; }
     }
 }

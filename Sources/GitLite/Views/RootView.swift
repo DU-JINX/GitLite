@@ -249,6 +249,15 @@ private struct TopBarView: View {
             }
             .buttonStyle(.plain)
 
+            if let repository = model.selectedRepository,
+               let operationState = repository.operationState {
+                repositoryOperationStatus(
+                    repository: repository,
+                    operationState: operationState,
+                    palette: palette
+                )
+            }
+
             Spacer()
 
             Button {
@@ -273,6 +282,50 @@ private struct TopBarView: View {
         .padding(.horizontal, 12)
         .background(
             model.hasCustomBackground ? Color.clear : palette.panelStrong
+        )
+    }
+
+    /// 构建选中仓库未完成 Git 操作的醒目状态条。
+    ///
+    /// - Parameters:
+    ///   - repository: 当前选中的仓库概要。
+    ///   - operationState: Git 真实操作状态。
+    ///   - palette: 当前主题颜色。
+    /// - Returns: 包含操作名称和可选冲突数量的顶部状态视图。
+    private func repositoryOperationStatus(
+        repository: RepositorySummary,
+        operationState: RepositoryOperationState,
+        palette: ThemePalette
+    ) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .bold))
+            Text(operationState.statusText(currentBranch: repository.currentBranch))
+                .lineLimit(1)
+            if repository.conflictedFiles > 0 {
+                Text("· \(repository.conflictedFiles) 个冲突")
+                    .lineLimit(1)
+            }
+        }
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(palette.warning)
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(palette.warning.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(palette.warning.opacity(0.38), lineWidth: 1)
+        )
+        .help(
+            repository.conflictedFiles > 0
+                ? "当前操作尚未结束，并有 \(repository.conflictedFiles) 个文件冲突"
+                : "当前操作尚未结束，完成提交或退出操作后状态才会消失"
+        )
+        .accessibilityLabel(
+            repository.conflictedFiles > 0
+                ? "\(operationState.statusText(currentBranch: repository.currentBranch))，\(repository.conflictedFiles) 个冲突"
+                : operationState.statusText(currentBranch: repository.currentBranch)
         )
     }
 }

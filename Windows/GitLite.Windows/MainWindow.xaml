@@ -4,10 +4,10 @@
         xmlns:controls="clr-namespace:GitLite.Windows.Controls"
         xmlns:ic="clr-namespace:FluentIcons.Wpf;assembly=FluentIcons.Wpf"
         Title="GitLite"
-        Width="1280"
-        Height="740"
-        MinWidth="980"
-        MinHeight="620"
+        Width="1440"
+        Height="900"
+        MinWidth="1180"
+        MinHeight="720"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None"
         ResizeMode="CanResize"
@@ -134,34 +134,49 @@
                                FontSize="12"
                                Foreground="{DynamicResource MutedTextBrush}"
                                VerticalAlignment="Center" />
-                <TextBlock Grid.Column="1"
+                <TextBlock x:Name="ReferenceName"
+                           Grid.Column="1"
                            Text="{Binding Name}"
                            FontFamily="Cascadia Mono, Consolas"
-                           FontSize="12"
+                           FontSize="13"
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" />
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <ic:FluentIcon Icon="Star"
-                                   IconVariant="Filled"
-                                   IconSize="Size12"
+                    <StackPanel x:Name="IncomingStatus"
+                                Orientation="Horizontal"
+                                Visibility="Collapsed"
+                                ToolTip="需要拉取">
+                        <ic:FluentIcon Icon="ArrowDownload"
+                                       IconSize="Size12"
+                                       FontSize="10"
+                                       Foreground="{DynamicResource AccentBrush}" />
+                        <TextBlock Text="{Binding Behind}"
+                                   FontFamily="Cascadia Mono, Consolas"
                                    FontSize="11"
-                                   Foreground="{DynamicResource WarningBrush}"
-                                   Margin="3,0">
-                        <ic:FluentIcon.Style>
-                            <Style TargetType="ic:FluentIcon">
-                                <Setter Property="Visibility" Value="Collapsed" />
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsFavorite}" Value="True">
-                                        <Setter Property="Visibility" Value="Visible" />
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </ic:FluentIcon.Style>
-                    </ic:FluentIcon>
-                    <TextBlock Text="{Binding SecondaryText}"
-                               Foreground="{DynamicResource TertiaryTextBrush}"
-                               FontSize="10"
-                               Margin="4,0,7,0" />
+                                   Foreground="{DynamicResource AccentBrush}" />
+                    </StackPanel>
+                    <StackPanel x:Name="OutgoingStatus"
+                                Orientation="Horizontal"
+                                Visibility="Collapsed"
+                                Margin="3,0,0,0"
+                                ToolTip="需要推送">
+                        <ic:FluentIcon Icon="ArrowUpload"
+                                       IconSize="Size12"
+                                       FontSize="10"
+                                       Foreground="{DynamicResource SuccessBrush}" />
+                        <TextBlock Text="{Binding Ahead}"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource SuccessBrush}" />
+                    </StackPanel>
+                    <ic:FluentIcon x:Name="NoUpstreamIcon"
+                                   Icon="LinkAdd"
+                                   IconSize="Size12"
+                                   FontSize="10"
+                                   Foreground="{DynamicResource TertiaryTextBrush}"
+                                   Visibility="Collapsed"
+                                   Margin="4,0,7,0"
+                                   ToolTip="未设置上游" />
                 </StackPanel>
             </Grid>
             <HierarchicalDataTemplate.Triggers>
@@ -174,6 +189,207 @@
                 </DataTrigger>
                 <DataTrigger Binding="{Binding Kind}" Value="Tag">
                     <Setter TargetName="ReferenceIcon" Property="Icon" Value="Tag" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsRemote}" Value="True">
+                    <Setter TargetName="ReferenceIcon" Property="Icon" Value="Connected" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsFavorite}" Value="True">
+                    <Setter TargetName="ReferenceIcon" Property="Icon" Value="Star" />
+                    <Setter TargetName="ReferenceIcon" Property="IconVariant" Value="Filled" />
+                    <Setter TargetName="ReferenceIcon" Property="Foreground" Value="{DynamicResource WarningBrush}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsCurrent}" Value="True">
+                    <Setter TargetName="ReferenceIcon" Property="Icon" Value="Tag" />
+                    <Setter TargetName="ReferenceIcon" Property="IconVariant" Value="Filled" />
+                    <Setter TargetName="ReferenceIcon" Property="Foreground" Value="{DynamicResource WarningBrush}" />
+                    <Setter TargetName="ReferenceName" Property="FontWeight" Value="SemiBold" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding HasIncoming}" Value="True">
+                    <Setter TargetName="IncomingStatus" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding HasOutgoing}" Value="True">
+                    <Setter TargetName="OutgoingStatus" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding HasNoUpstream}" Value="True">
+                    <Setter TargetName="NoUpstreamIcon" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </HierarchicalDataTemplate.Triggers>
+        </HierarchicalDataTemplate>
+
+        <Style x:Key="CompactCheckBoxStyle" TargetType="CheckBox">
+            <Setter Property="Width" Value="16" />
+            <Setter Property="Height" Value="16" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Border x:Name="CheckBorder"
+                                Width="14"
+                                Height="14"
+                                CornerRadius="3"
+                                BorderThickness="1"
+                                BorderBrush="{DynamicResource TertiaryTextBrush}"
+                                Background="Transparent">
+                            <ic:FluentIcon x:Name="CheckIcon"
+                                           Icon="Checkmark"
+                                           IconSize="Size12"
+                                           FontSize="9"
+                                           Foreground="White"
+                                           Visibility="Collapsed"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="CheckBorder" Property="Background" Value="{DynamicResource AccentBrush}" />
+                                <Setter TargetName="CheckBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                <Setter TargetName="CheckIcon" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CheckBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ChangeToolbarButtonStyle" TargetType="Button" BasedOn="{StaticResource IconButtonStyle}">
+            <Setter Property="Width" Value="26" />
+            <Setter Property="Height" Value="26" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Margin" Value="1" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
+
+        <Style x:Key="ChangeTreeItemStyle" TargetType="TreeViewItem">
+            <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+            <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TreeViewItem">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="28" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Border x:Name="ChangeSelectionBorder" Background="Transparent">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition x:Name="ChangeExpanderColumn" Width="18" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <ToggleButton x:Name="ChangeExpander"
+                                                  IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}}"
+                                                  Width="18"
+                                                  Height="28"
+                                                  Background="Transparent"
+                                                  BorderThickness="0"
+                                                  Foreground="{DynamicResource MutedTextBrush}">
+                                        <ToggleButton.Template>
+                                            <ControlTemplate TargetType="ToggleButton">
+                                                <Border Background="Transparent">
+                                                    <ic:FluentIcon x:Name="ChangeExpanderIcon"
+                                                                   Icon="ChevronDown"
+                                                                   IconSize="Size12"
+                                                                   FontSize="9"
+                                                                   Foreground="{TemplateBinding Foreground}"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center" />
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsChecked" Value="False">
+                                                        <Setter TargetName="ChangeExpanderIcon" Property="Icon" Value="ChevronRight" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </ToggleButton.Template>
+                                    </ToggleButton>
+                                    <ContentPresenter Grid.Column="1"
+                                                      ContentSource="Header"
+                                                      VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                            <ItemsPresenter x:Name="ChangeItemsHost" Grid.Row="1" Margin="14,0,0,0" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="HasItems" Value="False">
+                                <Setter TargetName="ChangeExpander" Property="Visibility" Value="Collapsed" />
+                                <Setter TargetName="ChangeExpanderColumn" Property="Width" Value="0" />
+                            </Trigger>
+                            <Trigger Property="IsExpanded" Value="False">
+                                <Setter TargetName="ChangeItemsHost" Property="Visibility" Value="Collapsed" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ChangeSelectionBorder" Property="Background" Value="{DynamicResource SelectionBrush}" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True" />
+                                    <Condition Property="IsSelected" Value="False" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="ChangeSelectionBorder" Property="Background" Value="{DynamicResource HoverBrush}" />
+                            </MultiTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <HierarchicalDataTemplate x:Key="ChangeTreeTemplate" ItemsSource="{Binding Children}">
+            <Grid Height="28">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="20" />
+                    <ColumnDefinition Width="18" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <CheckBox Style="{StaticResource CompactCheckBoxStyle}"
+                          IsChecked="{Binding IsChecked, Mode=OneWay}"
+                          Visibility="{Binding CanToggleStaging, Converter={StaticResource BoolToVisibilityConverter}}"
+                          CommandParameter="{Binding}"
+                          Click="ToggleChangeStage_Click"
+                          VerticalAlignment="Center" />
+                <ic:FluentIcon x:Name="ChangeNodeIcon"
+                               Grid.Column="1"
+                               Icon="Document"
+                               IconSize="Size16"
+                               FontSize="11"
+                               Foreground="{DynamicResource MutedTextBrush}"
+                               VerticalAlignment="Center" />
+                <TextBlock x:Name="ChangeNodeName"
+                           Grid.Column="2"
+                           Text="{Binding Name}"
+                           FontFamily="Cascadia Mono, Consolas"
+                           FontSize="12"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Grid.Column="3"
+                           Text="{Binding SecondaryText}"
+                           FontSize="11"
+                           Foreground="{DynamicResource TertiaryTextBrush}"
+                           Margin="8,0,8,0"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+            </Grid>
+            <HierarchicalDataTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsSection}" Value="True">
+                    <Setter TargetName="ChangeNodeIcon" Property="Icon" Value="Folder" />
+                    <Setter TargetName="ChangeNodeName" Property="FontFamily" Value="Segoe UI Variable Text, Microsoft YaHei UI" />
+                    <Setter TargetName="ChangeNodeName" Property="FontWeight" Value="SemiBold" />
+                    <Setter TargetName="ChangeNodeName" Property="FontSize" Value="13" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsFolder}" Value="True">
+                    <Setter TargetName="ChangeNodeIcon" Property="Icon" Value="Folder" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsConflict}" Value="True">
+                    <Setter TargetName="ChangeNodeIcon" Property="Icon" Value="Warning" />
+                    <Setter TargetName="ChangeNodeIcon" Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                    <Setter TargetName="ChangeNodeName" Property="Foreground" Value="{DynamicResource DangerBrush}" />
                 </DataTrigger>
             </HierarchicalDataTemplate.Triggers>
         </HierarchicalDataTemplate>
@@ -198,7 +414,7 @@
 
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="20" />
+                    <RowDefinition Height="24" />
                     <RowDefinition Height="52" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
@@ -309,9 +525,9 @@
 
                 <Grid Grid.Row="2">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition x:Name="RepositoryColumn" Width="291" MinWidth="44" MaxWidth="480" />
+                        <ColumnDefinition x:Name="RepositoryColumn" Width="333" MinWidth="44" MaxWidth="480" />
                         <ColumnDefinition x:Name="RepositorySplitterColumn" Width="9" />
-                        <ColumnDefinition x:Name="BranchColumn" Width="209" MinWidth="35" MaxWidth="520" />
+                        <ColumnDefinition x:Name="BranchColumn" Width="231" MinWidth="36" MaxWidth="520" />
                         <ColumnDefinition Width="9" />
                         <ColumnDefinition Width="*" MinWidth="320" />
                     </Grid.ColumnDefinitions>
@@ -321,9 +537,10 @@
                         <Grid>
                             <Grid x:Name="RepositoryExpandedPanel">
                                 <Grid.RowDefinitions>
-                                    <RowDefinition Height="38" />
+                                    <RowDefinition Height="44" />
                                     <RowDefinition Height="38" />
                                     <RowDefinition Height="*" />
+                                    <RowDefinition Height="34" />
                                 </Grid.RowDefinitions>
                                 <StackPanel Orientation="Horizontal"
                                             HorizontalAlignment="Right"
@@ -366,7 +583,8 @@
                                             <GroupStyle.HeaderTemplate>
                                                 <DataTemplate>
                                                     <Grid Height="28" Margin="10,0">
-                                                        <ic:FluentIcon Icon="Star"
+                                                        <ic:FluentIcon x:Name="RepositoryGroupIcon"
+                                                                       Icon="Star"
                                                                        IconVariant="Filled"
                                                                        IconSize="Size12"
                                                                        FontSize="12"
@@ -374,6 +592,11 @@
                                                                        HorizontalAlignment="Left"
                                                                        VerticalAlignment="Center" />
                                                     </Grid>
+                                                    <DataTemplate.Triggers>
+                                                        <DataTrigger Binding="{Binding Name}" Value="未收藏项目">
+                                                            <Setter TargetName="RepositoryGroupIcon" Property="IconVariant" Value="Regular" />
+                                                        </DataTrigger>
+                                                    </DataTemplate.Triggers>
                                                 </DataTemplate>
                                             </GroupStyle.HeaderTemplate>
                                         </GroupStyle>
@@ -510,6 +733,41 @@
                                         </DataTemplate>
                                     </ListBox.ItemTemplate>
                                 </ListBox>
+
+                                <Button Grid.Row="3"
+                                        Background="Transparent"
+                                        BorderThickness="0"
+                                        Margin="8,0"
+                                        Padding="10,0"
+                                        HorizontalContentAlignment="Stretch"
+                                        Click="ToggleUnfavoriteRepositories_Click"
+                                        ToolTip="展开或收起未收藏项目">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="18" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="18" />
+                                        </Grid.ColumnDefinitions>
+                                        <ic:FluentIcon Icon="StarOff"
+                                                       IconSize="Size12"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource MutedTextBrush}"
+                                                       VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding UnfavoriteRepositoryLabel}"
+                                                   Foreground="{DynamicResource MutedTextBrush}"
+                                                   FontSize="12"
+                                                   VerticalAlignment="Center" />
+                                        <ic:FluentIcon x:Name="UnfavoriteRepositoriesChevron"
+                                                       Grid.Column="2"
+                                                       Icon="ChevronRight"
+                                                       IconSize="Size12"
+                                                       FontSize="9"
+                                                       Foreground="{DynamicResource MutedTextBrush}"
+                                                       HorizontalAlignment="Right"
+                                                       VerticalAlignment="Center" />
+                                    </Grid>
+                                </Button>
                             </Grid>
 
                             <Grid x:Name="RepositoryCollapsedPanel" Visibility="Collapsed">
@@ -553,7 +811,7 @@
                     <Border Grid.Column="2" Background="{DynamicResource PanelBackgroundBrush}">
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="35" />
+                                <ColumnDefinition Width="36" />
                                 <ColumnDefinition Width="1" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
@@ -661,7 +919,13 @@
                                           Background="Transparent"
                                           BorderThickness="0"
                                           SelectedItemChanged="BranchTree_SelectedItemChanged"
-                                          MouseDoubleClick="BranchTree_MouseDoubleClick" />
+                                          PreviewMouseRightButtonDown="SelectContextItem_PreviewMouseRightButtonDown"
+                                          ContextMenuOpening="BranchTree_ContextMenuOpening"
+                                          MouseDoubleClick="BranchTree_MouseDoubleClick">
+                                    <TreeView.ContextMenu>
+                                        <ContextMenu />
+                                    </TreeView.ContextMenu>
+                                </TreeView>
                             </Grid>
                         </Grid>
                     </Border>
@@ -801,7 +1065,12 @@
                                     <ListBox x:Name="CommitList"
                                              Grid.Row="2"
                                              ItemsSource="{Binding Commits}"
-                                             SelectionChanged="CommitList_SelectionChanged">
+                                             SelectionChanged="CommitList_SelectionChanged"
+                                             PreviewMouseRightButtonDown="SelectContextItem_PreviewMouseRightButtonDown"
+                                             ContextMenuOpening="CommitList_ContextMenuOpening">
+                                        <ListBox.ContextMenu>
+                                            <ContextMenu />
+                                        </ListBox.ContextMenu>
                                         <ListBox.ItemContainerStyle>
                                             <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
                                                 <Setter Property="Padding" Value="0" />
@@ -879,83 +1148,202 @@
                                     </StackPanel>
                                 </TabItem.Header>
                                 <Grid>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="36" />
-                                        <RowDefinition Height="*" />
-                                        <RowDefinition Height="58" />
-                                    </Grid.RowDefinitions>
-                                    <StackPanel Orientation="Horizontal" Margin="7,2">
-                                        <Button Content="暂存" Click="Stage_Click" />
-                                        <Button Content="取消暂存" Click="Unstage_Click" />
-                                        <Button Content="全部暂存" Click="StageAll_Click" />
-                                    </StackPanel>
-                                    <Grid Grid.Row="1">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="360" MinWidth="250" />
-                                            <ColumnDefinition Width="9" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <ListBox x:Name="ChangeList"
-                                                 ItemsSource="{Binding Changes}"
-                                                 SelectionChanged="ChangeList_SelectionChanged">
-                                            <ListBox.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Grid Height="28">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="18" />
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <ic:FluentIcon Icon="CircleSmall" IconVariant="Filled"
-                                                                       Foreground="{DynamicResource AccentBrush}"
-                                                                       IconSize="Size12" FontSize="10"
-                                                                       VerticalAlignment="Center" />
-                                                        <TextBlock Grid.Column="1" Text="{Binding Path}"
-                                                                   FontFamily="Cascadia Mono, Consolas" FontSize="12"
-                                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                        <TextBlock Grid.Column="2" Text="{Binding StatusLabel}"
-                                                                   FontSize="11" Foreground="{DynamicResource MutedTextBrush}"
-                                                                   Margin="6,0" VerticalAlignment="Center" />
-                                                    </Grid>
-                                                </DataTemplate>
-                                            </ListBox.ItemTemplate>
-                                        </ListBox>
-                                        <GridSplitter Grid.Column="1" Width="9" Cursor="SizeWE" />
-                                        <Grid Grid.Column="2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition x:Name="ChangesColumn" Width="380" MinWidth="0" MaxWidth="720" />
+                                        <ColumnDefinition Width="9" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Grid Background="{DynamicResource PanelBackgroundBrush}">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="36" />
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="1" />
+                                            <RowDefinition Height="176" />
+                                        </Grid.RowDefinitions>
+
+                                        <Grid Margin="7,0">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="刷新"
+                                                        Click="Refresh_Click">
+                                                    <ic:FluentIcon Icon="ArrowClockwise" IconSize="Size16" FontSize="13" />
+                                                </Button>
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="撤销选中修改"
+                                                        Click="DiscardSelectedChange_Click">
+                                                    <ic:FluentIcon Icon="ArrowUndo" IconSize="Size16" FontSize="13" />
+                                                </Button>
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="显示差异"
+                                                        Click="ShowSelectedDiff_Click">
+                                                    <ic:FluentIcon Icon="BranchCompare" IconSize="Size16" FontSize="13" />
+                                                </Button>
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="无提示搁置"
+                                                        Click="StashAllChanges_Click">
+                                                    <ic:FluentIcon Icon="Archive" IconSize="Size16" FontSize="13" />
+                                                </Button>
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="视图选项"
+                                                        Click="ChangeViewOptions_Click">
+                                                    <ic:FluentIcon Icon="Eye" IconSize="Size16" FontSize="13" />
+                                                </Button>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Center">
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="全部展开"
+                                                        Click="ExpandAllChanges_Click">
+                                                    <ic:FluentIcon Icon="ChevronDoubleDown" IconSize="Size16" FontSize="12" />
+                                                </Button>
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        ToolTip="全部收起"
+                                                        Click="CollapseAllChanges_Click">
+                                                    <ic:FluentIcon Icon="ChevronDoubleUp" IconSize="Size16" FontSize="12" />
+                                                </Button>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <Grid Grid.Row="1">
+                                            <TreeView x:Name="ChangeTreeView"
+                                                      ItemsSource="{Binding ChangeTree}"
+                                                      ItemTemplate="{StaticResource ChangeTreeTemplate}"
+                                                      ItemContainerStyle="{StaticResource ChangeTreeItemStyle}"
+                                                      Background="Transparent"
+                                                      BorderThickness="0"
+                                                      SelectedItemChanged="ChangeTree_SelectedItemChanged"
+                                                      PreviewMouseRightButtonDown="SelectContextItem_PreviewMouseRightButtonDown"
+                                                      ContextMenuOpening="ChangeTree_ContextMenuOpening">
+                                                <TreeView.ContextMenu>
+                                                    <ContextMenu />
+                                                </TreeView.ContextMenu>
+                                            </TreeView>
+                                            <StackPanel x:Name="CleanWorkspacePanel"
+                                                        HorizontalAlignment="Center"
+                                                        VerticalAlignment="Center">
+                                                <ic:FluentIcon Icon="CheckmarkCircle"
+                                                               IconVariant="Filled"
+                                                               IconSize="Size24"
+                                                               FontSize="21"
+                                                               Foreground="{DynamicResource SuccessBrush}"
+                                                               HorizontalAlignment="Center" />
+                                                <TextBlock Text="工作区干净"
+                                                           FontSize="13"
+                                                           Foreground="{DynamicResource MutedTextBrush}"
+                                                           Margin="0,8,0,0" />
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <Border Grid.Row="2" Background="{DynamicResource DividerBrush}" />
+
+                                        <Grid Grid.Row="3" Margin="10,8,10,9">
                                             <Grid.RowDefinitions>
-                                                <RowDefinition Height="38" />
+                                                <RowDefinition Height="24" />
                                                 <RowDefinition Height="*" />
+                                                <RowDefinition Height="22" />
+                                                <RowDefinition Height="34" />
                                             </Grid.RowDefinitions>
-                                            <TextBlock Text="Diff 预览" FontWeight="SemiBold" FontSize="12"
-                                                       Margin="10,0" VerticalAlignment="Center" />
-                                            <TextBox x:Name="DiffText" Grid.Row="1"
-                                                     Text="选择一个变更以查看 Diff。"
-                                                     IsReadOnly="True"
-                                                     Background="{DynamicResource TerminalBackgroundBrush}"
-                                                     BorderThickness="0"
-                                                     FontFamily="Cascadia Mono, Consolas"
-                                                     FontSize="12"
-                                                     AcceptsReturn="True" AcceptsTab="True"
-                                                     TextWrapping="NoWrap"
+                                            <Grid>
+                                                <CheckBox x:Name="AmendCommitCheckBox"
+                                                          Content="修正"
+                                                          FontSize="12"
+                                                          VerticalAlignment="Center" />
+                                                <Button Style="{StaticResource ChangeToolbarButtonStyle}"
+                                                        HorizontalAlignment="Right"
+                                                        ToolTip="提交消息历史记录"
+                                                        Click="CommitHistory_Click">
+                                                    <ic:FluentIcon Icon="History" IconSize="Size16" FontSize="13" />
+                                                </Button>
+                                            </Grid>
+                                            <TextBox x:Name="CommitMessageTextBox"
+                                                     Grid.Row="1"
+                                                     Tag="提交消息"
+                                                     AcceptsReturn="True"
+                                                     TextWrapping="Wrap"
                                                      VerticalScrollBarVisibility="Auto"
-                                                     HorizontalScrollBarVisibility="Auto" />
+                                                     Padding="7,6"
+                                                     Margin="0,3,0,5" />
+                                            <StackPanel Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ic:FluentIcon Icon="Person"
+                                                               IconSize="Size12"
+                                                               FontSize="10"
+                                                               Foreground="{DynamicResource TertiaryTextBrush}" />
+                                                <TextBlock Text="{Binding AuthorDisplay}"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource MutedTextBrush}"
+                                                           Margin="5,0,0,0"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Row="3" Orientation="Horizontal" VerticalAlignment="Bottom">
+                                                <Button Style="{StaticResource PrimaryButtonStyle}"
+                                                        Content="提交"
+                                                        Padding="15,5"
+                                                        Margin="0,2,6,0"
+                                                        Click="Commit_Click" />
+                                                <Button Content="提交并推送…"
+                                                        Padding="13,5"
+                                                        Margin="0,2,0,0"
+                                                        Click="CommitAndPush_Click" />
+                                            </StackPanel>
                                         </Grid>
                                     </Grid>
-                                    <Border Grid.Row="2"
-                                            Background="{DynamicResource PanelStrongBrush}"
-                                            BorderBrush="{DynamicResource DividerBrush}"
-                                            BorderThickness="0,1,0,0" Padding="8">
-                                        <DockPanel>
-                                            <Button DockPanel.Dock="Right"
-                                                    Style="{StaticResource PrimaryButtonStyle}"
-                                                    Content="提交" Padding="22,5"
-                                                    Click="Commit_Click" />
-                                            <TextBox x:Name="CommitMessageTextBox"
-                                                     Tag="输入提交信息"
-                                                     Margin="0,0,7,0"
-                                                     VerticalContentAlignment="Center" />
-                                        </DockPanel>
-                                    </Border>
+
+                                    <GridSplitter Grid.Column="1"
+                                                  Width="9"
+                                                  Cursor="SizeWE"
+                                                  DragCompleted="ChangesSplitter_DragCompleted">
+                                        <GridSplitter.Template>
+                                            <ControlTemplate TargetType="GridSplitter">
+                                                <Grid Background="Transparent">
+                                                    <Border Width="1" Background="{DynamicResource DividerBrush}" />
+                                                </Grid>
+                                            </ControlTemplate>
+                                        </GridSplitter.Template>
+                                    </GridSplitter>
+
+                                    <Grid Grid.Column="2" Background="{DynamicResource TerminalBackgroundBrush}">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="38" />
+                                            <RowDefinition Height="1" />
+                                            <RowDefinition Height="*" />
+                                        </Grid.RowDefinitions>
+                                        <Grid Margin="10,0">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ic:FluentIcon Icon="Document"
+                                                               IconSize="Size16"
+                                                               FontSize="12"
+                                                               Foreground="{DynamicResource AccentBrush}" />
+                                                <TextBlock Text="{Binding SelectedChangePath}"
+                                                           FontFamily="Cascadia Mono, Consolas"
+                                                           FontSize="12"
+                                                           FontWeight="SemiBold"
+                                                           Margin="6,0,0,0"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding SelectedChangeStatus}"
+                                                       HorizontalAlignment="Right"
+                                                       VerticalAlignment="Center"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource MutedTextBrush}" />
+                                        </Grid>
+                                        <Border Grid.Row="1" Background="{DynamicResource DividerBrush}" />
+                                        <TextBox x:Name="DiffText"
+                                                 Grid.Row="2"
+                                                 Text="选择一个变更以查看 Diff。"
+                                                 IsReadOnly="True"
+                                                 Background="Transparent"
+                                                 BorderThickness="0"
+                                                 FontFamily="Cascadia Mono, Consolas"
+                                                 FontSize="12"
+                                                 Padding="10,8"
+                                                 AcceptsReturn="True"
+                                                 AcceptsTab="True"
+                                                 TextWrapping="NoWrap"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 HorizontalScrollBarVisibility="Auto" />
+                                    </Grid>
                                 </Grid>
                             </TabItem>
                         </TabControl>
