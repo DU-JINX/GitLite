@@ -706,6 +706,12 @@ private enum IdeaChangeDirectoryTreeRow: Identifiable {
     }
 }
 
+/// 一次经过用户确认的撤销修改请求，保留文件所在的 Git 区域。
+private struct ChangeDiscardCandidate {
+    let change: WorkingTreeChange
+    let scope: ChangeDiffScope
+}
+
 /// 将 IDEA 变更能力融入 GitLite 统一视觉语言的工作区页面。
 private struct CompactChangesScreen: View {
     let repository: RepositorySummary
@@ -720,7 +726,7 @@ private struct CompactChangesScreen: View {
     ]
     @State private var collapsedChangeGroupIDs: Set<String> = []
     @State private var amendCommit = false
-    @State private var discardCandidate: WorkingTreeChange?
+    @State private var discardCandidate: ChangeDiscardCandidate?
     @State private var showsAbortOperationConfirmation = false
     /// 用户分组选择的持久化形式；页签切换会销毁视图，@State 无法保留。
     @AppStorage("changesGroupingModes") private var storedGroupingModesRaw = "directory,module"
@@ -854,34 +860,45 @@ private struct CompactChangesScreen: View {
             }
         }
         .alert(
-            discardCandidate.map {
-                $0.isIgnored || $0.isUntracked
+            discardCandidate.map { candidate in
+                candidate.change.isIgnored
+                    || candidate.change.isUntracked
+                    || (candidate.scope == .staged && !repository.hasCommits)
                     ? "永久删除未受版本管理的内容？"
-                    : "回滚文件修改？"
-            } ?? "回滚文件修改？",
+                    : "撤销文件修改？"
+            } ?? "撤销文件修改？",
             isPresented: Binding(
                 get: { discardCandidate != nil },
                 set: { if !$0 { discardCandidate = nil } }
             ),
             presenting: discardCandidate
-        ) { change in
+        ) { candidate in
             Button("取消", role: .cancel) {
                 discardCandidate = nil
             }
             Button(
-                change.isIgnored || change.isUntracked ? "永久删除" : "回滚",
+                candidate.change.isIgnored
+                    || candidate.change.isUntracked
+                    || (candidate.scope == .staged && !repository.hasCommits)
+                    ? "永久删除"
+                    : "撤销修改",
                 role: .destructive
             ) {
-                model.discard(change)
+                model.discard(candidate.change, scope: candidate.scope)
                 discardCandidate = nil
             }
-        } message: { change in
+        } message: { candidate in
+            let change = candidate.change
             Text(
                 change.isIgnored
                     ? "忽略项 \(change.path) 将被永久删除；如果它是目录，其中的全部内容也会一并删除。此操作无法由 Git 恢复。"
                     : change.isUntracked
                     ? "未跟踪项 \(change.path) 将被永久删除；如果它是目录，其中的全部内容也会一并删除。此操作无法由 Git 恢复。"
-                    : "\(change.path) 的工作区修改将被还原。"
+                    : candidate.scope == .staged && !repository.hasCommits
+                    ? "当前仓库还没有 HEAD；\(change.path) 将从暂存区和工作区永久删除。此操作无法由 Git 恢复。"
+                    : candidate.scope == .staged
+                    ? "\(change.path) 的暂存区和工作区修改都将恢复到 HEAD。"
+                    : "\(change.path) 的工作区修改将被撤销。"
             )
         }
         .alert(
@@ -963,9 +980,11 @@ private struct CompactChangesScreen: View {
                 help: "撤销选中修改",
                 palette: palette
             ) {
-                if model.selectedChangeDiffScope == .unstaged,
-                   model.selectedChange?.isConflicted == false {
-                    discardCandidate = model.selectedChange
+                if let change = model.selectedChange, !change.isConflicted {
+                    discardCandidate = ChangeDiscardCandidate(
+                        change: change,
+                        scope: model.selectedChangeDiffScope
+                    )
                 }
             }
             ideaToolbarButton(
@@ -1548,7 +1567,10 @@ private struct CompactChangesScreen: View {
                 }
             },
             onDiscard: {
-                discardCandidate = change
+                discardCandidate = ChangeDiscardCandidate(
+                    change: change,
+                    scope: section.scope
+                )
             }
         )
     }

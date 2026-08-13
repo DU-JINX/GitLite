@@ -2453,22 +2453,29 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 按文件类型执行带二次确认的安全回滚或清理命令。
+    /// 按文件类型和所选 Git 区域执行带二次确认的撤销或清理命令。
     /// </summary>
     /// <param name="change">需要处理的文件变更。</param>
     /// <param name="scope">当前选择的差异区域。</param>
     /// <returns>表示处理完成的任务。</returns>
     private async Task DiscardChangeAsync(WorkingTreeChange change, ChangeDiffScope scope)
     {
-        if (scope != ChangeDiffScope.Unstaged)
+        // 1. 冲突状态不自动选边，避免撤销时覆盖用户的合并结果。
+        if (change.IsConflicted)
         {
-            ShowError("无法回滚", "请先选择工作区中的未暂存修改。");
+            ShowError("无法撤销", $"{change.Path} 处于合并冲突状态，请先解决冲突或中止当前 Git 操作。");
             return;
         }
-        var permanentlyDeletes = change.IsUntracked || change.IsIgnored;
-        var prompt = permanentlyDeletes
+        // 2. 先展示与实际影响范围一致的确认信息。
+        var stagedWithoutHead = scope == ChangeDiffScope.Staged && SelectedRepository is { HasCommits: false };
+        var permanentlyDeletes = change.IsUntracked || change.IsIgnored || stagedWithoutHead;
+        var prompt = stagedWithoutHead
+            ? $"当前仓库还没有 HEAD；{change.Path} 将从暂存区和工作区永久删除。继续吗？"
+            : permanentlyDeletes
             ? $"{change.Path} 不受 Git 版本管理，将被永久删除且无法恢复。继续吗？"
-            : $"将还原 {change.Path} 的工作区修改。继续吗？";
+            : scope == ChangeDiffScope.Staged
+                ? $"将把 {change.Path} 的暂存区和工作区修改都恢复到 HEAD。继续吗？"
+                : $"将撤销 {change.Path} 的工作区修改。继续吗？";
         if (System.Windows.MessageBox.Show(
                 this,
                 prompt,
@@ -2478,11 +2485,50 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             return;
         }
-        var arguments = change.IsIgnored
-            ? new[] { "clean", "-fdX", "--", change.Path }
-            : change.IsUntracked
-                ? new[] { "clean", "-fd", "--", change.Path }
-                : new[] { "restore", "--", change.Path };
+        // 3. 按未跟踪、忽略、暂存和未暂存四类状态生成精确命令。
+        string[] arguments;
+        if (change.IsIgnored || change.IsUntracked)
+        {
+            if (scope != ChangeDiffScope.Unstaged)
+            {
+                ShowError("无法撤销", $"{change.Path} 不在暂存区，无法撤销暂存修改。");
+                return;
+            }
+            arguments = change.IsIgnored
+                ? ["clean", "-fdX", "--", change.Path]
+                : ["clean", "-fd", "--", change.Path];
+        }
+        else if (scope == ChangeDiffScope.Staged)
+        {
+            if (!change.HasStagedChanges || SelectedRepository is null)
+            {
+                ShowError("无法撤销", $"{change.Path} 没有可撤销的暂存修改。");
+                return;
+            }
+            if (SelectedRepository.HasCommits)
+            {
+                var paths = new List<string> { change.Path };
+                if (change.OriginalPath is { } originalPath && originalPath != change.Path)
+                {
+                    paths.Add(originalPath);
+                }
+                arguments = ["restore", "--source=HEAD", "--staged", "--worktree", "--", .. paths];
+            }
+            else
+            {
+                arguments = ["rm", "-r", "-f", "--", change.Path];
+            }
+        }
+        else
+        {
+            if (!change.HasUnstagedChanges)
+            {
+                ShowError("无法撤销", $"{change.Path} 没有可撤销的工作区修改。");
+                return;
+            }
+            arguments = ["restore", "--worktree", "--", change.Path];
+        }
+        // 4. 仅执行通过状态校验的真实 Git 命令，并在完成后刷新界面。
         await RunMutationAsync(arguments, permanentlyDeletes ? $"已删除 {change.Path}。" : $"已撤销 {change.Path} 的修改。", false);
     }
 

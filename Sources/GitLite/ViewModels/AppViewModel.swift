@@ -1430,27 +1430,61 @@ final class AppViewModel: ObservableObject {
         runAndRefresh(arguments: arguments)
     }
 
-    /// 放弃指定文件的工作区修改。
+    /// 放弃指定文件在目标区域中的修改。
     ///
-    /// - Parameter change: 已由界面确认的文件变更。
+    /// - Parameters:
+    ///   - change: 已由界面确认的文件变更。
+    ///   - scope: 用户执行撤销时选中的暂存区或工作区。
     /// - Returns: 无返回值。
-    func discard(_ change: WorkingTreeChange) {
+    func discard(_ change: WorkingTreeChange, scope: ChangeDiffScope) {
+        // 1. 冲突状态不自动选边，避免撤销时覆盖用户的合并结果。
         guard !change.isConflicted else {
             // 冲突文件直接 restore 会报晦涩的 “needs merge” 错误；
             // 选边覆盖又可能悄悄丢掉用户已完成的合并工作，改为明确提示。
             errorMessage = "\(change.path) 处于合并冲突状态，请先解决冲突或使用 merge --abort 放弃合并。"
             return
         }
+        // 2. 按未跟踪、忽略、暂存和未暂存四类状态生成精确命令。
         let arguments: [String]
         if change.isIgnored {
+            guard scope == .unstaged else {
+                errorMessage = "\(change.path) 不在暂存区，无法撤销暂存修改。"
+                return
+            }
             // 忽略文件不在索引中，restore 会失败；必须用 clean -x 才能删除。
             arguments = ["clean", "-f", "-d", "-x", "--", change.path]
         } else if change.isUntracked {
+            guard scope == .unstaged else {
+                errorMessage = "\(change.path) 不在暂存区，无法撤销暂存修改。"
+                return
+            }
             // -d 允许清理未跟踪的目录。
             arguments = ["clean", "-f", "-d", "--", change.path]
+        } else if scope == .staged {
+            guard change.hasStagedChanges, let repository = selectedRepository else {
+                errorMessage = "\(change.path) 没有可撤销的暂存修改。"
+                return
+            }
+            if repository.hasCommits {
+                // 3. 已暂存修改以 HEAD 为唯一恢复源，确保索引与工作区一致。
+                // 同时恢复索引和工作区；重命名必须把原路径一起恢复。
+                var paths = [change.path]
+                if let originalPath = change.originalPath, originalPath != change.path {
+                    paths.append(originalPath)
+                }
+                arguments = ["restore", "--source=HEAD", "--staged", "--worktree", "--"] + paths
+            } else {
+                // 初始提交前没有 HEAD，已暂存内容只能从索引和工作区一并移除。
+                arguments = ["rm", "-r", "-f", "--", change.path]
+            }
         } else {
+            guard change.hasUnstagedChanges else {
+                errorMessage = "\(change.path) 没有可撤销的工作区修改。"
+                return
+            }
             arguments = ["restore", "--worktree", "--", change.path]
         }
+        // 4. 仅执行通过状态校验的真实 Git 命令，并在完成后刷新界面。
         runAndRefresh(arguments: arguments)
     }
 
@@ -2007,6 +2041,11 @@ final class AppViewModel: ObservableObject {
                let currentChange = loadedDetails.changes.first(where: { $0.id == selectedChangeID }) {
                 let preservedScope: ChangeDiffScope
                 if selectedChangeDiffScope == .staged && currentChange.hasStagedChanges {
+                    preservedScope = .staged
+                } else if selectedChangeDiffScope == .unstaged && currentChange.hasUnstagedChanges {
+                    preservedScope = .unstaged
+                } else if currentChange.hasStagedChanges {
+                    // 暂存后原工作区范围已经不存在，自动跟随同一文件到暂存区。
                     preservedScope = .staged
                 } else {
                     preservedScope = .unstaged
