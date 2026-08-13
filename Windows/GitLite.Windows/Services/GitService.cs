@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using GitLite.Windows.Models;
 
 namespace GitLite.Windows.Services;
@@ -28,13 +29,19 @@ public sealed class GitService
             ["symbolic-ref", "--short", "-q", "HEAD"],
             cancellationToken);
         var branch = branchResult.StandardOutput.Trim();
+        var hasCommitsResult = await RunAsync(
+            repositoryPath,
+            ["rev-parse", "--verify", "HEAD"],
+            cancellationToken);
+        var hasCommits = hasCommitsResult.IsSuccess;
+        var isDetached = branch.Length == 0 && hasCommits;
         if (branch.Length == 0)
         {
             var headResult = await RunAsync(
                 repositoryPath,
                 ["rev-parse", "--short", "HEAD"],
                 cancellationToken);
-            branch = headResult.IsSuccess ? $"detached@{headResult.StandardOutput.Trim()}" : "未知";
+            branch = headResult.IsSuccess ? $"detached@{headResult.StandardOutput.Trim()}" : "(无提交)";
         }
 
         var statusResult = await RunAsync(
@@ -46,6 +53,13 @@ public sealed class GitService
 
         var ahead = 0;
         var behind = 0;
+        var upstreamNameResult = await RunAsync(
+            repositoryPath,
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            cancellationToken);
+        var upstream = upstreamNameResult.IsSuccess
+            ? upstreamNameResult.StandardOutput.Trim()
+            : null;
         var upstreamResult = await RunAsync(
             repositoryPath,
             ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
@@ -63,13 +77,23 @@ public sealed class GitService
             }
         }
 
+        var remoteResult = await RunAsync(repositoryPath, ["remote"], cancellationToken);
+        var remoteNames = remoteResult.IsSuccess
+            ? remoteResult.StandardOutput
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [];
+
         return new RepositorySummary(
             System.IO.Path.GetFileName(repositoryPath.TrimEnd(System.IO.Path.DirectorySeparatorChar)),
             repositoryPath,
             branch,
+            upstream,
+            remoteNames,
             changes.Count,
             ahead,
-            behind);
+            behind,
+            isDetached,
+            hasCommits);
     }
 
     /// <summary>
@@ -85,13 +109,26 @@ public sealed class GitService
         var summaryTask = GetSummaryAsync(repositoryPath, cancellationToken);
         var changesTask = GetChangesAsync(repositoryPath, cancellationToken);
         var branchesTask = GetBranchesAsync(repositoryPath, cancellationToken);
+        var tagsTask = GetTagsAsync(repositoryPath, cancellationToken);
         var commitsTask = GetCommitsAsync(repositoryPath, 250, cancellationToken);
-        await Task.WhenAll(summaryTask, changesTask, branchesTask, commitsTask);
+        var authorNameTask = RunAsync(repositoryPath, ["config", "user.name"], cancellationToken);
+        var authorEmailTask = RunAsync(repositoryPath, ["config", "user.email"], cancellationToken);
+        await Task.WhenAll(
+            summaryTask,
+            changesTask,
+            branchesTask,
+            tagsTask,
+            commitsTask,
+            authorNameTask,
+            authorEmailTask);
         return new RepositoryDetails(
             await summaryTask,
             await changesTask,
             await branchesTask,
-            await commitsTask);
+            await tagsTask,
+            await commitsTask,
+            (await authorNameTask).IsSuccess ? (await authorNameTask).StandardOutput.Trim() : null,
+            (await authorEmailTask).IsSuccess ? (await authorEmailTask).StandardOutput.Trim() : null);
     }
 
     /// <summary>
@@ -124,13 +161,18 @@ public sealed class GitService
     {
         var result = await RunAsync(
             repositoryPath,
-            ["for-each-ref", "--format=%(refname)%09%(HEAD)", "refs/heads", "refs/remotes"],
+            [
+                "for-each-ref",
+                "--format=%(refname)%1f%(HEAD)%1f%(upstream:short)%1f%(upstream:track)%1f%(authoremail)",
+                "refs/heads",
+                "refs/remotes"
+            ],
             cancellationToken);
         EnsureSuccess(result);
         return result.StandardOutput
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(line => line.Split('\t'))
-            .Where(fields => fields.Length >= 2)
+            .Select(line => line.Split('\u001f'))
+            .Where(fields => fields.Length >= 5)
             .Select(fields =>
             {
                 var reference = fields[0];
@@ -138,7 +180,15 @@ public sealed class GitService
                 var name = reference
                     .Replace("refs/heads/", string.Empty, StringComparison.Ordinal)
                     .Replace("refs/remotes/", string.Empty, StringComparison.Ordinal);
-                return new BranchInfo(name, fields[1] == "*", isRemote);
+                var (ahead, behind) = ParseTrackCounts(fields[3]);
+                return new BranchInfo(
+                    name,
+                    fields[1] == "*",
+                    isRemote,
+                    fields[2].Length == 0 ? null : fields[2],
+                    ahead,
+                    behind,
+                    fields[4].Trim(' ', '<', '>'));
             })
             .Where(branch => !branch.Name.EndsWith("/HEAD", StringComparison.Ordinal))
             .OrderByDescending(branch => branch.IsCurrent)
@@ -148,37 +198,183 @@ public sealed class GitService
     }
 
     /// <summary>
+    /// 读取仓库中的全部标签及其目标提交。
+    /// </summary>
+    /// <param name="repositoryPath">Git 仓库根目录。</param>
+    /// <param name="cancellationToken">用于中止读取的取消令牌。</param>
+    /// <returns>按标签名排序的标签列表。</returns>
+    public async Task<IReadOnlyList<TagInfo>> GetTagsAsync(
+        string repositoryPath,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await RunAsync(
+            repositoryPath,
+            ["for-each-ref", "--format=%(refname:short)%1f%(objectname)", "refs/tags"],
+            cancellationToken);
+        EnsureSuccess(result);
+        return result.StandardOutput
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(line => line.Split('\u001f'))
+            .Where(fields => fields.Length >= 2)
+            .Select(fields => new TagInfo(fields[0], fields[1]))
+            .OrderBy(tag => tag.Name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    /// <summary>
     /// 读取最近提交。
     /// </summary>
     /// <param name="repositoryPath">Git 仓库根目录。</param>
     /// <param name="limit">最多读取的提交数量。</param>
     /// <param name="cancellationToken">用于中止读取的取消令牌。</param>
+    /// <param name="pathFilter">可选的仓库相对路径；提供后只读取影响该路径的提交。</param>
     /// <returns>按 Git 输出顺序排列的提交列表。</returns>
     public async Task<IReadOnlyList<CommitInfo>> GetCommitsAsync(
         string repositoryPath,
         int limit,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? pathFilter = null)
     {
+        var arguments = new List<string>
+        {
+            "log",
+            $"--max-count={limit}",
+            "--topo-order",
+            "--decorate=full",
+            "--date=iso-strict",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s"
+        };
+        if (!string.IsNullOrWhiteSpace(pathFilter))
+        {
+            arguments.Add("--");
+            arguments.Add(pathFilter.Trim());
+        }
         var result = await RunAsync(
             repositoryPath,
-            ["log", $"--max-count={limit}", "--date=iso-strict", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s"],
+            arguments,
             cancellationToken);
         if (!result.IsSuccess && result.StandardError.Contains("does not have any commits", StringComparison.OrdinalIgnoreCase))
         {
             return [];
         }
         EnsureSuccess(result);
-        return result.StandardOutput
+        var commits = result.StandardOutput
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(line => line.Split('\u001f'))
-            .Where(fields => fields.Length >= 5)
+            .Where(fields => fields.Length >= 7)
             .Select(fields => new CommitInfo(
                 fields[0],
                 fields[1],
-                fields[2],
-                DateTimeOffset.TryParse(fields[3], out var date) ? date : DateTimeOffset.MinValue,
-                string.Join('\u001f', fields.Skip(4))))
+                fields[2].Split(' ', StringSplitOptions.RemoveEmptyEntries),
+                fields[3],
+                DateTimeOffset.TryParse(fields[4], out var date) ? date : DateTimeOffset.MinValue,
+                fields[5]
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(NormalizeDecoration)
+                    .Where(value => value.Length > 0)
+                    .ToArray(),
+                string.Join('\u001f', fields.Skip(6))))
             .ToArray();
+        var layouts = BuildGraphLayouts(commits);
+        return commits
+            .Select(commit => commit with { GraphLayout = layouts.GetValueOrDefault(commit.Hash) })
+            .ToArray();
+    }
+
+    /// <summary>
+    /// 解析 Git 上游跟踪文本中的领先和落后数量。
+    /// </summary>
+    /// <param name="trackText">例如 [ahead 2, behind 1] 的 Git 文本。</param>
+    /// <returns>领先和落后提交数。</returns>
+    private static (int Ahead, int Behind) ParseTrackCounts(string trackText)
+    {
+        var aheadMatch = Regex.Match(trackText, @"ahead\s+(\d+)", RegexOptions.IgnoreCase);
+        var behindMatch = Regex.Match(trackText, @"behind\s+(\d+)", RegexOptions.IgnoreCase);
+        return (
+            aheadMatch.Success ? int.Parse(aheadMatch.Groups[1].Value) : 0,
+            behindMatch.Success ? int.Parse(behindMatch.Groups[1].Value) : 0);
+    }
+
+    /// <summary>
+    /// 把完整 Git 引用名称缩短为界面使用的本地、远程或标签名称。
+    /// </summary>
+    /// <param name="decoration">git log 返回的原始引用装饰。</param>
+    /// <returns>去除 refs 前缀后的引用装饰。</returns>
+    private static string NormalizeDecoration(string decoration)
+    {
+        if (decoration.StartsWith("HEAD -> refs/heads/", StringComparison.Ordinal))
+        {
+            return "HEAD -> " + decoration["HEAD -> refs/heads/".Length..];
+        }
+        if (decoration.StartsWith("tag: refs/tags/", StringComparison.Ordinal))
+        {
+            return "tag: " + decoration["tag: refs/tags/".Length..];
+        }
+        return decoration
+            .Replace("refs/heads/", string.Empty, StringComparison.Ordinal)
+            .Replace("refs/remotes/", string.Empty, StringComparison.Ordinal)
+            .Replace("refs/tags/", string.Empty, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 根据提交父子关系生成与 macOS 版一致的稳定多轨道拓扑布局。
+    /// </summary>
+    /// <param name="commits">按拓扑顺序排列的提交。</param>
+    /// <returns>以提交完整哈希为键的逐行图谱布局。</returns>
+    private static IReadOnlyDictionary<string, CommitGraphLayout> BuildGraphLayouts(
+        IReadOnlyList<CommitInfo> commits)
+    {
+        var activeLanes = new List<string>();
+        var activeColors = new List<int>();
+        var nextColor = 0;
+        var layouts = new Dictionary<string, CommitGraphLayout>(StringComparer.Ordinal);
+        foreach (var commit in commits)
+        {
+            var nodeLane = activeLanes.IndexOf(commit.Hash);
+            if (nodeLane < 0)
+            {
+                activeLanes.Add(commit.Hash);
+                activeColors.Add(nextColor++);
+                nodeLane = activeLanes.Count - 1;
+            }
+
+            var topLanes = activeLanes.ToArray();
+            var topColors = activeColors.ToArray();
+            var nodeColor = activeColors[nodeLane];
+            var bottomLanes = activeLanes.ToList();
+            var bottomColors = activeColors.ToList();
+            bottomLanes.RemoveAt(nodeLane);
+            bottomColors.RemoveAt(nodeLane);
+            for (var parentIndex = 0; parentIndex < commit.ParentHashes.Count; parentIndex++)
+            {
+                var parentHash = commit.ParentHashes[parentIndex];
+                if (bottomLanes.Contains(parentHash, StringComparer.Ordinal))
+                {
+                    continue;
+                }
+                var insertionIndex = Math.Min(nodeLane + parentIndex, bottomLanes.Count);
+                bottomLanes.Insert(insertionIndex, parentHash);
+                bottomColors.Insert(insertionIndex, parentIndex == 0 ? nodeColor : nextColor++);
+            }
+
+            var parentLanes = commit.ParentHashes
+                .Select(hash => bottomLanes.FindIndex(value => value.Equals(hash, StringComparison.Ordinal)))
+                .Where(index => index >= 0)
+                .ToArray();
+            var parentColors = parentLanes.Select(index => bottomColors[index]).ToArray();
+            layouts[commit.Hash] = new CommitGraphLayout(
+                topLanes,
+                topColors,
+                bottomLanes.ToArray(),
+                bottomColors.ToArray(),
+                nodeLane,
+                nodeColor,
+                parentLanes,
+                parentColors);
+            activeLanes = bottomLanes;
+            activeColors = bottomColors;
+        }
+        return layouts;
     }
 
     /// <summary>

@@ -39,18 +39,28 @@ public sealed class WorkspaceService
     /// <returns>仍然存在的工作区路径；没有有效记录时返回空值。</returns>
     public string? LoadWorkspacePath()
     {
+        var path = LoadSettings().WorkspacePath;
+        return path is { Length: > 0 } && Directory.Exists(path) ? path : null;
+    }
+
+    /// <summary>
+    /// 读取工作区、主题、背景与面板布局设置。
+    /// </summary>
+    /// <returns>反序列化后的设置；文件无效时返回默认设置。</returns>
+    public WorkspaceSettings LoadSettings()
+    {
         try
         {
             if (!File.Exists(_settingsPath))
             {
-                return null;
+                return new WorkspaceSettings();
             }
-            var settings = JsonSerializer.Deserialize<WorkspaceSettings>(File.ReadAllText(_settingsPath));
-            return settings?.WorkspacePath is { Length: > 0 } path && Directory.Exists(path) ? path : null;
+            return JsonSerializer.Deserialize<WorkspaceSettings>(File.ReadAllText(_settingsPath))
+                   ?? new WorkspaceSettings();
         }
         catch
         {
-            return null;
+            return new WorkspaceSettings();
         }
     }
 
@@ -61,12 +71,26 @@ public sealed class WorkspaceService
     /// <returns>无返回值。</returns>
     public void SaveWorkspacePath(string workspacePath)
     {
+        var settings = LoadSettings();
+        settings.WorkspacePath = workspacePath;
+        SaveSettings(settings);
+    }
+
+    /// <summary>
+    /// 原子保存工作区与完整界面偏好。
+    /// </summary>
+    /// <param name="settings">需要持久化的完整设置。</param>
+    /// <returns>无返回值。</returns>
+    public void SaveSettings(WorkspaceSettings settings)
+    {
         var directory = System.IO.Path.GetDirectoryName(_settingsPath)!;
         Directory.CreateDirectory(directory);
         var json = JsonSerializer.Serialize(
-            new WorkspaceSettings(workspacePath),
+            settings,
             new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(_settingsPath, json);
+        var temporaryPath = _settingsPath + ".tmp";
+        File.WriteAllText(temporaryPath, json);
+        File.Move(temporaryPath, _settingsPath, true);
     }
 
     /// <summary>
@@ -125,6 +149,23 @@ public sealed class WorkspaceService
     /// <summary>
     /// 持久化设置的数据结构。
     /// </summary>
-    /// <param name="WorkspacePath">最近选择的工作区路径。</param>
-    private sealed record WorkspaceSettings(string WorkspacePath);
+    public sealed class WorkspaceSettings
+    {
+        public int LayoutVersion { get; set; }
+        public string? WorkspacePath { get; set; }
+        public string Theme { get; set; } = "light";
+        public string? BackgroundPath { get; set; }
+        public double BackgroundOpacity { get; set; } = 0.58;
+        public double BackgroundBlur { get; set; } = 0;
+        public double RepositoryPaneWidth { get; set; } = 291;
+        public double BranchPaneWidth { get; set; } = 209;
+        public bool RepositoryPaneCollapsed { get; set; }
+        public bool BranchPaneCollapsed { get; set; }
+        public bool TerminalExpanded { get; set; }
+        public double TerminalHeight { get; set; } = 188;
+        public string[] UnfavoriteRepositoryPaths { get; set; } = [];
+        public string[] FavoriteBranchIds { get; set; } = [];
+        public bool GroupBranchesByDirectory { get; set; } = true;
+        public bool ShowTags { get; set; } = true;
+    }
 }

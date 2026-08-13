@@ -1,15 +1,33 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+
 namespace GitLite.Windows.Models;
 
 /// <summary>
-/// 工作区内单个 Git 仓库的摘要。
+/// 工作区内单个 Git 仓库的完整摘要。
 /// </summary>
 public sealed record RepositorySummary(
     string Name,
     string Path,
     string Branch,
+    string? Upstream,
+    IReadOnlyList<string> RemoteNames,
     int ChangeCount,
     int Ahead,
-    int Behind);
+    int Behind,
+    bool IsDetached,
+    bool HasCommits,
+    bool IsFavorite = true)
+{
+    public string SyncLabel => Ahead == 0 && Behind == 0
+        ? Upstream is null ? "无上游" : "已同步"
+        : Ahead > 0 && Behind > 0
+            ? $"↑ {Ahead}  ↓ {Behind}"
+            : Ahead > 0 ? $"↑ {Ahead}" : $"↓ {Behind}";
+
+    public string GroupName => IsFavorite ? "收藏项目" : "未收藏项目";
+}
 
 /// <summary>
 /// Git 工作区中的文件变更。
@@ -20,25 +38,83 @@ public sealed record WorkingTreeChange(
     char WorkTreeStatus,
     string? OriginalPath)
 {
-    public bool HasStagedChanges => IndexStatus is not ' ' and not '?';
-    public bool HasUnstagedChanges => WorkTreeStatus is not ' ';
+    public bool HasStagedChanges => IndexStatus is not ' ' and not '?' and not '!';
+    public bool HasUnstagedChanges => WorkTreeStatus is not ' ' and not '!';
     public bool IsUntracked => IndexStatus == '?' && WorkTreeStatus == '?';
-    public string StatusLabel => IsUntracked
-        ? "未跟踪"
-        : HasStagedChanges && HasUnstagedChanges
-            ? $"已暂存 {IndexStatus} · 未暂存 {WorkTreeStatus}"
-            : HasStagedChanges
-                ? $"已暂存 {IndexStatus}"
-                : $"未暂存 {WorkTreeStatus}";
+    public bool IsIgnored => IndexStatus == '!' && WorkTreeStatus == '!';
+    public bool IsConflicted => IndexStatus == 'U' || WorkTreeStatus == 'U' ||
+                                (IndexStatus == 'A' && WorkTreeStatus == 'A') ||
+                                (IndexStatus == 'D' && WorkTreeStatus == 'D');
+
+    public string StatusLabel => IsIgnored
+        ? "已忽略"
+        : IsUntracked
+            ? "未跟踪"
+            : IsConflicted
+                ? "冲突"
+                : IndexStatus == 'A'
+                    ? "新增"
+                    : IndexStatus == 'D' || WorkTreeStatus == 'D'
+                        ? "删除"
+                        : IndexStatus == 'R' || WorkTreeStatus == 'R'
+                            ? "重命名"
+                            : HasStagedChanges && WorkTreeStatus != ' '
+                                ? "已暂存 · 有修改"
+                                : HasStagedChanges ? "已暂存" : "已修改";
+
+    public string FileName => System.IO.Path.GetFileName(Path);
+    public string DirectoryName => System.IO.Path.GetDirectoryName(Path)?.Replace('\\', '/') ?? string.Empty;
 }
 
 /// <summary>
-/// Git 分支信息。
+/// Git 本地或远程分支信息。
 /// </summary>
-public sealed record BranchInfo(string Name, bool IsCurrent, bool IsRemote)
+public sealed record BranchInfo(
+    string Name,
+    bool IsCurrent,
+    bool IsRemote,
+    string? Upstream,
+    int Ahead,
+    int Behind,
+    string AuthorEmail,
+    bool IsFavorite = false)
 {
+    public string Id => $"{(IsRemote ? "remote" : "local")}:{Name}";
     public string DisplayName => IsCurrent ? $"● {Name}" : Name;
     public string KindLabel => IsRemote ? "远程" : "本地";
+    public string StatusText => IsRemote
+        ? "远程"
+        : Upstream is null
+            ? "无上游"
+            : Ahead == 0 && Behind == 0
+                ? "已同步"
+                : Ahead > 0 && Behind > 0
+                    ? $"↑ {Ahead}  ↓ {Behind}"
+                    : Ahead > 0 ? $"↑ {Ahead}" : $"↓ {Behind}";
+}
+
+/// <summary>
+/// Git 标签信息。
+/// </summary>
+public sealed record TagInfo(string Name, string TargetHash)
+{
+    public string Id => $"tag:{Name}";
+}
+
+/// <summary>
+/// 一行提交图谱中的输入、节点和父提交输出轨道。
+/// </summary>
+public sealed record CommitGraphLayout(
+    IReadOnlyList<string> TopLanes,
+    IReadOnlyList<int> TopLaneColors,
+    IReadOnlyList<string> BottomLanes,
+    IReadOnlyList<int> BottomLaneColors,
+    int NodeLane,
+    int NodeColor,
+    IReadOnlyList<int> ParentLanes,
+    IReadOnlyList<int> ParentColors)
+{
+    public int LaneCount => Math.Max(TopLanes.Count, BottomLanes.Count);
 }
 
 /// <summary>
@@ -47,11 +123,117 @@ public sealed record BranchInfo(string Name, bool IsCurrent, bool IsRemote)
 public sealed record CommitInfo(
     string Hash,
     string ShortHash,
+    IReadOnlyList<string> ParentHashes,
     string Author,
     DateTimeOffset AuthoredAt,
+    IReadOnlyList<string> Decorations,
     string Subject)
 {
-    public string DisplayTime => AuthoredAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+    public CommitGraphLayout? GraphLayout { get; init; }
+    public bool HasDecorations => Decorations.Count > 0;
+
+    public string DecorationSummary
+    {
+        get
+        {
+            var head = Decorations.FirstOrDefault(value => value.StartsWith("HEAD -> ", StringComparison.Ordinal));
+            var local = head?.Replace("HEAD -> ", string.Empty, StringComparison.Ordinal)
+                        ?? Decorations.FirstOrDefault(value => !value.StartsWith("tag: ", StringComparison.Ordinal));
+            if (local is null)
+            {
+                return Decorations.FirstOrDefault()?.Replace("tag: ", string.Empty, StringComparison.Ordinal) ?? string.Empty;
+            }
+            var pairedRemote = Decorations.FirstOrDefault(value => value.EndsWith($"/{local}", StringComparison.Ordinal));
+            return pairedRemote is null ? local : $"{pairedRemote.Split('/')[0]} & {local}";
+        }
+    }
+
+    public string DisplayTime
+    {
+        get
+        {
+            var local = AuthoredAt.ToLocalTime();
+            var today = DateTimeOffset.Now.Date;
+            if (local.Date == today)
+            {
+                return $"今天 {local:HH:mm}";
+            }
+            if (local.Date == today.AddDays(-1))
+            {
+                return $"昨天 {local:HH:mm}";
+            }
+            return local.ToString("yyyy/M/d HH:mm");
+        }
+    }
+}
+
+/// <summary>
+/// 分支树节点种类。
+/// </summary>
+public enum ReferenceNodeKind
+{
+    Section,
+    Folder,
+    Branch,
+    Tag
+}
+
+/// <summary>
+/// 可展开的本地、远程分支和标签树节点。
+/// </summary>
+public sealed class ReferenceTreeNode : INotifyPropertyChanged
+{
+    private bool _isExpanded = true;
+    private bool _isSelected;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string Id { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public ReferenceNodeKind Kind { get; init; }
+    public BranchInfo? Branch { get; init; }
+    public TagInfo? Tag { get; init; }
+    public ObservableCollection<ReferenceTreeNode> Children { get; } = [];
+    public bool IsCurrent => Branch?.IsCurrent == true;
+    public bool IsRemote => Branch?.IsRemote == true;
+    public bool IsFavorite => Branch?.IsFavorite == true;
+    public string SecondaryText => Branch?.StatusText ?? string.Empty;
+    public bool CanSelect => Kind is ReferenceNodeKind.Branch or ReferenceNodeKind.Tag;
+    public string IconGlyph => Kind switch
+    {
+        ReferenceNodeKind.Section => string.Empty,
+        ReferenceNodeKind.Folder => "▱",
+        ReferenceNodeKind.Tag => "◆",
+        _ => "⑂"
+    };
+
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set
+        {
+            if (_isExpanded == value)
+            {
+                return;
+            }
+            _isExpanded = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsExpanded)));
+        }
+    }
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value)
+            {
+                return;
+            }
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+        }
+    }
 }
 
 /// <summary>
@@ -76,4 +258,7 @@ public sealed record RepositoryDetails(
     RepositorySummary Summary,
     IReadOnlyList<WorkingTreeChange> Changes,
     IReadOnlyList<BranchInfo> Branches,
-    IReadOnlyList<CommitInfo> Commits);
+    IReadOnlyList<TagInfo> Tags,
+    IReadOnlyList<CommitInfo> Commits,
+    string? AuthorName,
+    string? AuthorEmail);

@@ -8,6 +8,7 @@
         <!-- 默认采用与 macOS 版一致的明亮、半透明工作台配色。 -->
         <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#EDF0F5" />
         <SolidColorBrush x:Key="WindowWashBrush" Color="#B8EDF0F5" />
+        <SolidColorBrush x:Key="TitleBarBrush" Color="#F4F5FA" />
         <SolidColorBrush x:Key="TopBarBrush" Color="#F5FFFFFF" />
         <SolidColorBrush x:Key="PanelBackgroundBrush" Color="#E8FFFFFF" />
         <SolidColorBrush x:Key="PanelStrongBrush" Color="#F8FFFFFF" />
@@ -23,6 +24,9 @@
         <SolidColorBrush x:Key="HoverBrush" Color="#EAF1FA" />
         <SolidColorBrush x:Key="SuccessBrush" Color="#15935B" />
         <SolidColorBrush x:Key="WarningBrush" Color="#B86B06" />
+        <SolidColorBrush x:Key="RemoteBrush" Color="#7847BF" />
+        <SolidColorBrush x:Key="GraphOrangeBrush" Color="#E68424" />
+        <SolidColorBrush x:Key="GraphMintBrush" Color="#28BFA0" />
         <SolidColorBrush x:Key="DangerBrush" Color="#C9303B" />
         <SolidColorBrush x:Key="TerminalBackgroundBrush" Color="#F7F9FC" />
         <SolidColorBrush x:Key="TerminalTextBrush" Color="#252B36" />
