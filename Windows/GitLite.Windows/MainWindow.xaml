@@ -2,6 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:GitLite.Windows.Controls"
+        xmlns:ic="clr-namespace:FluentIcons.Wpf;assembly=FluentIcons.Wpf"
         Title="GitLite"
         Width="1280"
         Height="740"
@@ -15,14 +16,19 @@
         Loaded="Window_Loaded"
         StateChanged="Window_StateChanged"
         Closing="Window_Closing">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0"
+                      ResizeBorderThickness="6"
+                      GlassFrameThickness="0"
+                      CornerRadius="10"
+                      UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
     <Window.Resources>
         <Style x:Key="MacToolbarButtonStyle" TargetType="Button" BasedOn="{StaticResource IconButtonStyle}">
             <Setter Property="Width" Value="30" />
             <Setter Property="Height" Value="30" />
             <Setter Property="MinHeight" Value="0" />
             <Setter Property="Margin" Value="2" />
-            <Setter Property="FontFamily" Value="Segoe UI Symbol" />
-            <Setter Property="FontSize" Value="13" />
         </Style>
 
         <Style x:Key="PlainRailButtonStyle" TargetType="Button" BasedOn="{StaticResource RailButtonStyle}">
@@ -30,8 +36,6 @@
             <Setter Property="Height" Value="25" />
             <Setter Property="MinHeight" Value="0" />
             <Setter Property="Margin" Value="4,1" />
-            <Setter Property="FontFamily" Value="Segoe UI Symbol" />
-            <Setter Property="FontSize" Value="12" />
         </Style>
 
         <Style x:Key="TrafficLightButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
@@ -60,24 +64,31 @@
                             <Border x:Name="SelectionBorder" Background="Transparent">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="18" />
+                                        <ColumnDefinition x:Name="ExpanderColumn" Width="18" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                     <ToggleButton x:Name="Expander"
+                                    <ToggleButton x:Name="Expander"
                                                    IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}}"
                                                    Width="18" Height="27"
                                                   Background="Transparent"
                                                   BorderThickness="0"
-                                                  Foreground="{DynamicResource MutedTextBrush}"
-                                                   Content="⌄"
-                                                   FontFamily="Segoe UI Symbol"
-                                                   FontSize="11">
+                                                  Foreground="{DynamicResource MutedTextBrush}">
                                         <ToggleButton.Template>
                                             <ControlTemplate TargetType="ToggleButton">
                                                 <Border Background="Transparent">
-                                                    <ContentPresenter HorizontalAlignment="Center"
-                                                                      VerticalAlignment="Center" />
+                                                    <ic:FluentIcon x:Name="ExpanderIcon"
+                                                                   Icon="ChevronDown"
+                                                                   IconSize="Size12"
+                                                                   FontSize="10"
+                                                                   Foreground="{TemplateBinding Foreground}"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center" />
                                                 </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsChecked" Value="False">
+                                                        <Setter TargetName="ExpanderIcon" Property="Icon" Value="ChevronRight" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
                                             </ControlTemplate>
                                         </ToggleButton.Template>
                                     </ToggleButton>
@@ -90,10 +101,10 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="HasItems" Value="False">
-                                <Setter TargetName="Expander" Property="Visibility" Value="Hidden" />
+                                <Setter TargetName="Expander" Property="Visibility" Value="Collapsed" />
+                                <Setter TargetName="ExpanderColumn" Property="Width" Value="0" />
                             </Trigger>
                             <Trigger Property="IsExpanded" Value="False">
-                                <Setter TargetName="Expander" Property="Content" Value="›" />
                                 <Setter TargetName="ItemsHost" Property="Visibility" Value="Collapsed" />
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
@@ -113,15 +124,16 @@
         <HierarchicalDataTemplate x:Key="ReferenceTreeTemplate" ItemsSource="{Binding Children}">
             <Grid Height="27">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="18" />
+                    <ColumnDefinition x:Name="ReferenceIconColumn" Width="18" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="{Binding IconGlyph}"
-                           FontFamily="Segoe UI Symbol"
-                           FontSize="11"
-                           Foreground="{DynamicResource MutedTextBrush}"
-                           VerticalAlignment="Center" />
+                <ic:FluentIcon x:Name="ReferenceIcon"
+                               Icon="ArrowSplit"
+                               IconSize="Size16"
+                               FontSize="12"
+                               Foreground="{DynamicResource MutedTextBrush}"
+                               VerticalAlignment="Center" />
                 <TextBlock Grid.Column="1"
                            Text="{Binding Name}"
                            FontFamily="Cascadia Mono, Consolas"
@@ -129,12 +141,14 @@
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" />
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="★"
-                               Foreground="{DynamicResource WarningBrush}"
-                               FontSize="11"
-                               Margin="3,0">
-                        <TextBlock.Style>
-                            <Style TargetType="TextBlock">
+                    <ic:FluentIcon Icon="Star"
+                                   IconVariant="Filled"
+                                   IconSize="Size12"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource WarningBrush}"
+                                   Margin="3,0">
+                        <ic:FluentIcon.Style>
+                            <Style TargetType="ic:FluentIcon">
                                 <Setter Property="Visibility" Value="Collapsed" />
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding IsFavorite}" Value="True">
@@ -142,14 +156,26 @@
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>
-                        </TextBlock.Style>
-                    </TextBlock>
+                        </ic:FluentIcon.Style>
+                    </ic:FluentIcon>
                     <TextBlock Text="{Binding SecondaryText}"
                                Foreground="{DynamicResource TertiaryTextBrush}"
                                FontSize="10"
                                Margin="4,0,7,0" />
                 </StackPanel>
             </Grid>
+            <HierarchicalDataTemplate.Triggers>
+                <DataTrigger Binding="{Binding Kind}" Value="Section">
+                    <Setter TargetName="ReferenceIcon" Property="Visibility" Value="Hidden" />
+                    <Setter TargetName="ReferenceIconColumn" Property="Width" Value="0" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Folder">
+                    <Setter TargetName="ReferenceIcon" Property="Icon" Value="Folder" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Tag">
+                    <Setter TargetName="ReferenceIcon" Property="Icon" Value="Tag" />
+                </DataTrigger>
+            </HierarchicalDataTemplate.Triggers>
         </HierarchicalDataTemplate>
     </Window.Resources>
 
@@ -172,7 +198,7 @@
 
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="24" />
+                    <RowDefinition Height="20" />
                     <RowDefinition Height="52" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
@@ -184,8 +210,8 @@
                     <Grid>
                         <StackPanel Orientation="Horizontal"
                                     HorizontalAlignment="Left"
-                                    VerticalAlignment="Center"
-                                    Margin="8,0,0,0">
+                                    VerticalAlignment="Top"
+                                    Margin="8,6,0,0">
                             <Button Style="{StaticResource TrafficLightButtonStyle}"
                                     Background="#FF5F57"
                                     ToolTip="关闭"
@@ -210,20 +236,20 @@
                         MouseLeftButtonDown="TopBar_MouseLeftButtonDown">
                     <Grid Margin="12,0">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="142" />
-                            <ColumnDefinition Width="260" />
+                            <ColumnDefinition Width="134" />
+                            <ColumnDefinition Width="234" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <Border Width="30" Height="30" CornerRadius="8" Background="{DynamicResource AccentBrush}">
-                                <TextBlock Text="⑂"
-                                           FontFamily="Segoe UI Symbol"
-                                           FontSize="15"
-                                           FontWeight="Bold"
-                                           Foreground="White"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center" />
+                                <ic:FluentIcon Icon="ArrowSplit"
+                                               IconVariant="Filled"
+                                               IconSize="Size20"
+                                               FontSize="16"
+                                               Foreground="White"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center" />
                             </Border>
                             <TextBlock Text="GitLite"
                                        FontSize="17"
@@ -245,32 +271,38 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="16" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="▱" FontFamily="Segoe UI Symbol"
-                                           Foreground="{DynamicResource MutedTextBrush}"
-                                           VerticalAlignment="Center" />
+                                <ic:FluentIcon Icon="Folder"
+                                               IconSize="Size16"
+                                               FontSize="15"
+                                               Foreground="{DynamicResource MutedTextBrush}"
+                                               VerticalAlignment="Center" />
                                 <TextBlock Grid.Column="1"
                                            Text="{Binding WorkspacePath}"
                                            TextTrimming="CharacterEllipsis"
                                            ToolTip="{Binding WorkspacePath}"
                                            VerticalAlignment="Center" />
-                                <TextBlock Grid.Column="2" Text="⌄"
-                                           FontFamily="Segoe UI Symbol"
-                                           FontSize="10"
-                                           HorizontalAlignment="Right"
-                                           VerticalAlignment="Center" />
+                                <ic:FluentIcon Grid.Column="2"
+                                               Icon="ChevronDown"
+                                               IconSize="Size12"
+                                               FontSize="10"
+                                               HorizontalAlignment="Right"
+                                               VerticalAlignment="Center" />
                             </Grid>
                         </Button>
 
                         <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
                             <Button Style="{StaticResource MacToolbarButtonStyle}"
-                                    Content="☼"
                                     ToolTip="切换明暗主题"
-                                    Click="ToggleTheme_Click" />
+                                    Click="ToggleTheme_Click">
+                                <ic:FluentIcon x:Name="ThemeModeIcon"
+                                               Icon="WeatherSunny" IconSize="Size16" FontSize="15" />
+                            </Button>
                             <Button x:Name="AppearanceButton"
                                     Style="{StaticResource MacToolbarButtonStyle}"
-                                    Content="▣"
                                     ToolTip="外观与背景"
-                                    Click="AppearanceButton_Click" />
+                                    Click="AppearanceButton_Click">
+                                <ic:FluentIcon Icon="Image" IconSize="Size16" FontSize="15" />
+                            </Button>
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -289,7 +321,7 @@
                         <Grid>
                             <Grid x:Name="RepositoryExpandedPanel">
                                 <Grid.RowDefinitions>
-                                    <RowDefinition Height="44" />
+                                    <RowDefinition Height="38" />
                                     <RowDefinition Height="38" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
@@ -298,46 +330,49 @@
                                             VerticalAlignment="Center"
                                             Margin="0,0,8,0">
                                     <Button Style="{StaticResource MacToolbarButtonStyle}"
-                                            Content="↻" ToolTip="刷新"
-                                            Click="ScanWorkspace_Click" />
+                                            ToolTip="刷新"
+                                            Click="ScanWorkspace_Click">
+                                        <ic:FluentIcon Icon="ArrowClockwise" IconSize="Size16" FontSize="14" />
+                                    </Button>
                                     <Button Style="{StaticResource MacToolbarButtonStyle}"
-                                            Content="▯" ToolTip="收起仓库列表"
-                                            Click="ToggleRepositoryPane_Click" />
+                                            ToolTip="收起仓库列表"
+                                            Click="ToggleRepositoryPane_Click">
+                                        <ic:FluentIcon Icon="PanelLeftContract" IconSize="Size16" FontSize="15" />
+                                    </Button>
                                 </StackPanel>
 
-                                <Grid Grid.Row="1" Margin="10,0,10,6">
+                                <Grid Grid.Row="1" Margin="8,0,8,6">
                                     <TextBox x:Name="RepositoryFilterTextBox"
                                              Tag=""
                                              TextChanged="RepositoryFilterTextBox_TextChanged"
                                              Padding="30,6,8,6" />
-                                    <TextBlock Text="⌕"
-                                               FontFamily="Segoe UI Symbol"
-                                               Foreground="{DynamicResource TertiaryTextBrush}"
-                                               Margin="10,0,0,0"
-                                               HorizontalAlignment="Left"
-                                               VerticalAlignment="Center"
-                                               IsHitTestVisible="False" />
+                                    <ic:FluentIcon Icon="Search"
+                                                   IconSize="Size16"
+                                                   FontSize="13"
+                                                   Foreground="{DynamicResource TertiaryTextBrush}"
+                                                   Margin="10,0,0,0"
+                                                   HorizontalAlignment="Left"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
                                 </Grid>
 
                                 <ListBox x:Name="RepositoryList"
                                          Grid.Row="2"
                                          ItemsSource="{Binding Repositories}"
                                          SelectionChanged="RepositoryList_SelectionChanged"
-                                         Margin="8,0,8,8">
+                                         Margin="2,0,2,8">
                                     <ListBox.GroupStyle>
                                         <GroupStyle>
                                             <GroupStyle.HeaderTemplate>
                                                 <DataTemplate>
                                                     <Grid Height="28" Margin="10,0">
-                                                        <TextBlock Text="★"
-                                                                   Foreground="{DynamicResource MutedTextBrush}"
-                                                                   FontSize="12"
-                                                                   VerticalAlignment="Center" />
-                                                        <TextBlock Text="{Binding ItemCount, StringFormat={}{0}}"
-                                                                   Foreground="{DynamicResource TertiaryTextBrush}"
-                                                                   FontSize="10"
-                                                                   HorizontalAlignment="Right"
-                                                                   VerticalAlignment="Center" />
+                                                        <ic:FluentIcon Icon="Star"
+                                                                       IconVariant="Filled"
+                                                                       IconSize="Size12"
+                                                                       FontSize="12"
+                                                                       Foreground="{DynamicResource MutedTextBrush}"
+                                                                       HorizontalAlignment="Left"
+                                                                       VerticalAlignment="Center" />
                                                     </Grid>
                                                 </DataTemplate>
                                             </GroupStyle.HeaderTemplate>
@@ -362,15 +397,16 @@
                                                         Width="3" Height="34" CornerRadius="2"
                                                         Background="{DynamicResource AccentBrush}"
                                                         Visibility="Collapsed" />
-                                                <StackPanel Grid.Column="1" Margin="8,0,4,0" VerticalAlignment="Center">
+                                                <StackPanel Grid.Column="1" Margin="5,0,4,0" VerticalAlignment="Center">
                                                     <TextBlock Text="{Binding Name}"
                                                                FontSize="14"
                                                                FontWeight="SemiBold"
                                                                TextTrimming="CharacterEllipsis" />
                                                     <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
-                                                        <TextBlock Text="⑂" FontFamily="Segoe UI Symbol"
-                                                                   FontSize="11"
-                                                                   Foreground="{DynamicResource TertiaryTextBrush}" />
+                                                        <ic:FluentIcon Icon="ArrowSplit"
+                                                                       IconSize="Size12"
+                                                                       FontSize="11"
+                                                                       Foreground="{DynamicResource TertiaryTextBrush}" />
                                                         <TextBlock Text="{Binding Branch}"
                                                                    FontFamily="Cascadia Mono, Consolas"
                                                                    FontSize="12"
@@ -379,46 +415,48 @@
                                                     </StackPanel>
                                                 </StackPanel>
                                                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <TextBlock Text="●" Foreground="{DynamicResource AccentBrush}"
-                                                               FontSize="12" Margin="1" ToolTip="未提交变更">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
+                                                    <ic:FluentIcon Icon="CircleSmall" IconVariant="Filled"
+                                                                   Foreground="{DynamicResource AccentBrush}"
+                                                                   IconSize="Size12" FontSize="10" Margin="1" ToolTip="未提交变更">
+                                                        <ic:FluentIcon.Style>
+                                                            <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding ChangeCount}" Value="0">
                                                                         <Setter Property="Visibility" Value="Collapsed" />
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
-                                                    <TextBlock Text="↙" Foreground="{DynamicResource AccentBrush}"
-                                                               FontSize="13" Margin="1" ToolTip="需要拉取">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
+                                                        </ic:FluentIcon.Style>
+                                                    </ic:FluentIcon>
+                                                    <ic:FluentIcon Icon="ArrowDownload" Foreground="{DynamicResource AccentBrush}"
+                                                                   IconSize="Size12" FontSize="11" Margin="1" ToolTip="需要拉取">
+                                                        <ic:FluentIcon.Style>
+                                                            <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding Behind}" Value="0">
                                                                         <Setter Property="Visibility" Value="Collapsed" />
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
-                                                    <TextBlock Text="↗" Foreground="{DynamicResource SuccessBrush}"
-                                                               FontSize="13" Margin="1" ToolTip="需要推送">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
+                                                        </ic:FluentIcon.Style>
+                                                    </ic:FluentIcon>
+                                                    <ic:FluentIcon Icon="ArrowUpload" Foreground="{DynamicResource SuccessBrush}"
+                                                                   IconSize="Size12" FontSize="11" Margin="1" ToolTip="需要推送">
+                                                        <ic:FluentIcon.Style>
+                                                            <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding Ahead}" Value="0">
                                                                         <Setter Property="Visibility" Value="Collapsed" />
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
-                                                    <TextBlock Text="●" Foreground="{DynamicResource SuccessBrush}"
-                                                               FontSize="11" Margin="1" ToolTip="已同步">
-                                                        <TextBlock.Style>
-                                                            <Style TargetType="TextBlock">
+                                                        </ic:FluentIcon.Style>
+                                                    </ic:FluentIcon>
+                                                    <ic:FluentIcon Icon="CircleSmall" IconVariant="Filled"
+                                                                   Foreground="{DynamicResource SuccessBrush}"
+                                                                   IconSize="Size12" FontSize="10" Margin="1" ToolTip="已同步">
+                                                        <ic:FluentIcon.Style>
+                                                            <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding Upstream}" Value="{x:Null}">
                                                                         <Setter Property="Foreground" Value="{DynamicResource TertiaryTextBrush}" />
@@ -433,14 +471,13 @@
                                                                 </Style.Triggers>
                                                                 <Setter Property="Visibility" Value="Collapsed" />
                                                             </Style>
-                                                        </TextBlock.Style>
-                                                    </TextBlock>
+                                                        </ic:FluentIcon.Style>
+                                                    </ic:FluentIcon>
                                                 </StackPanel>
                                                 <Button Grid.Column="3"
                                                         Width="24" Height="30" MinHeight="0"
                                                         Padding="0" Margin="0"
                                                         Background="Transparent" BorderThickness="0"
-                                                        Content="★"
                                                         CommandParameter="{Binding}"
                                                         Click="ToggleFavoriteRepository_Click">
                                                     <Button.Style>
@@ -453,6 +490,21 @@
                                                             </Style.Triggers>
                                                         </Style>
                                                     </Button.Style>
+                                                    <ic:FluentIcon x:Name="RepositoryFavoriteIcon"
+                                                                   Icon="Star"
+                                                                   IconSize="Size16"
+                                                                   FontSize="14">
+                                                        <ic:FluentIcon.Style>
+                                                            <Style TargetType="ic:FluentIcon">
+                                                                <Setter Property="IconVariant" Value="Regular" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsFavorite}" Value="True">
+                                                                        <Setter Property="IconVariant" Value="Filled" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </ic:FluentIcon.Style>
+                                                    </ic:FluentIcon>
                                                 </Button>
                                             </Grid>
                                         </DataTemplate>
@@ -467,8 +519,10 @@
                                 </Grid.RowDefinitions>
                                 <Button Style="{StaticResource MacToolbarButtonStyle}"
                                         HorizontalAlignment="Center"
-                                        Content="▰" ToolTip="展开仓库列表"
-                                        Click="ToggleRepositoryPane_Click" />
+                                        ToolTip="展开仓库列表"
+                                        Click="ToggleRepositoryPane_Click">
+                                    <ic:FluentIcon Icon="PanelLeftExpand" IconSize="Size16" FontSize="15" />
+                                </Button>
                                 <ListBox Grid.Row="1" ItemsSource="{Binding Repositories}" Margin="4">
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
@@ -504,48 +558,75 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Margin="0,5">
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="‹"
-                                        ToolTip="收起分支面板" Click="ToggleBranchPane_Click" />
-                                <Separator Margin="8,2" Background="{DynamicResource DividerBrush}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="＋"
-                                        ToolTip="从所选分支新建分支" Click="CreateBranch_Click"
-                                        IsEnabled="{Binding HasSelectedBranch}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="↙"
-                                        ToolTip="拉取所选分支" Click="PullBranch_Click"
-                                        IsEnabled="{Binding HasSelectedLocalBranch}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="⌫"
-                                        ToolTip="删除所选分支" Click="DeleteBranch_Click"
-                                        IsEnabled="{Binding CanDeleteSelectedBranch}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="⇆"
-                                        ToolTip="与当前分支比较" Click="CompareBranch_Click"
-                                        IsEnabled="{Binding CanCompareSelectedBranch}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="⌕"
-                                        ToolTip="仅显示我的分支" Click="ToggleMyBranches_Click" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="↗"
-                                        ToolTip="推送所选分支" Click="PushBranch_Click"
-                                        IsEnabled="{Binding HasSelectedLocalBranch}" />
-                                <Separator Margin="8,2" Background="{DynamicResource DividerBrush}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="☆"
-                                        ToolTip="收藏所选分支" Click="ToggleFavoriteBranch_Click"
-                                        IsEnabled="{Binding HasSelectedBranch}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="◎"
-                                        ToolTip="在日志中定位分支" Click="NavigateBranchToLog_Click"
-                                        IsEnabled="{Binding HasSelectedBranch}" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="⚙"
-                                        ToolTip="分支窗格设置" Click="BranchSettings_Click" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="▱"
-                                        ToolTip="按目录分组" Click="ToggleGroupBranches_Click" />
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="收起分支面板" Click="ToggleBranchPane_Click">
+                                    <ic:FluentIcon Icon="PanelLeftContract" IconSize="Size16" FontSize="13" />
+                                </Button>
                                 <Separator Margin="8,2" Background="{DynamicResource DividerBrush}" />
                                 <Button Style="{StaticResource PlainRailButtonStyle}"
-                                        FontFamily="Consolas" FontSize="10" Content=">_"
+                                        ToolTip="从所选分支新建分支" Click="CreateBranch_Click"
+                                        IsEnabled="{Binding HasSelectedBranch}">
+                                    <ic:FluentIcon Icon="Add" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="拉取所选分支" Click="PullBranch_Click"
+                                        IsEnabled="{Binding HasSelectedLocalBranch}">
+                                    <ic:FluentIcon Icon="ArrowDownload" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="删除所选分支" Click="DeleteBranch_Click"
+                                        IsEnabled="{Binding CanDeleteSelectedBranch}">
+                                    <ic:FluentIcon Icon="Delete" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="与当前分支比较" Click="CompareBranch_Click"
+                                        IsEnabled="{Binding CanCompareSelectedBranch}">
+                                    <ic:FluentIcon Icon="BranchCompare" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="仅显示我的分支" Click="ToggleMyBranches_Click">
+                                    <ic:FluentIcon Icon="PersonSearch" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="推送所选分支" Click="PushBranch_Click"
+                                        IsEnabled="{Binding HasSelectedLocalBranch}">
+                                    <ic:FluentIcon Icon="ArrowUpload" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Separator Margin="8,2" Background="{DynamicResource DividerBrush}" />
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="收藏所选分支" Click="ToggleFavoriteBranch_Click"
+                                        IsEnabled="{Binding HasSelectedBranch}">
+                                    <ic:FluentIcon Icon="Star" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="在日志中定位分支" Click="NavigateBranchToLog_Click"
+                                        IsEnabled="{Binding HasSelectedBranch}">
+                                    <ic:FluentIcon Icon="Target" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="分支窗格设置" Click="BranchSettings_Click">
+                                    <ic:FluentIcon Icon="Settings" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="按目录分组" Click="ToggleGroupBranches_Click">
+                                    <ic:FluentIcon Icon="Folder" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Separator Margin="8,2" Background="{DynamicResource DividerBrush}" />
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
                                         ToolTip="展开 Git 终端" Click="ToggleTerminal_Click"
-                                        IsEnabled="{Binding HasSelectedRepository}" />
+                                        IsEnabled="{Binding HasSelectedRepository}">
+                                    <ic:FluentIcon Icon="WindowConsole" IconSize="Size16" FontSize="13" />
+                                </Button>
                             </StackPanel>
                             <StackPanel Grid.Column="0" VerticalAlignment="Bottom" Margin="0,0,0,5">
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="⌄"
-                                        ToolTip="全部展开" Click="ExpandAllBranches_Click" />
-                                <Button Style="{StaticResource PlainRailButtonStyle}" Content="⌃"
-                                        ToolTip="全部收起" Click="CollapseAllBranches_Click" />
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="全部展开" Click="ExpandAllBranches_Click">
+                                    <ic:FluentIcon Icon="ChevronDoubleDown" IconSize="Size16" FontSize="13" />
+                                </Button>
+                                <Button Style="{StaticResource PlainRailButtonStyle}"
+                                        ToolTip="全部收起" Click="CollapseAllBranches_Click">
+                                    <ic:FluentIcon Icon="ChevronDoubleUp" IconSize="Size16" FontSize="13" />
+                                </Button>
                             </StackPanel>
                             <Border Grid.Column="1" Background="{DynamicResource DividerBrush}" />
 
@@ -560,17 +641,17 @@
                                              Tag="分支或标签"
                                              TextChanged="BranchFilterTextBox_TextChanged"
                                              Padding="30,6,8,6" />
-                                    <TextBlock Text="⌕" FontFamily="Segoe UI Symbol"
-                                               Foreground="{DynamicResource TertiaryTextBrush}"
-                                               Margin="10,0,0,0"
-                                               HorizontalAlignment="Left"
-                                               VerticalAlignment="Center"
-                                               IsHitTestVisible="False" />
+                                    <ic:FluentIcon Icon="Search" IconSize="Size16" FontSize="13"
+                                                   Foreground="{DynamicResource TertiaryTextBrush}"
+                                                   Margin="10,0,0,0"
+                                                   HorizontalAlignment="Left"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
                                 </Grid>
                                 <TextBlock Grid.Row="1"
                                            Text="HEAD(当前分支)"
                                            FontSize="13" FontWeight="SemiBold"
-                                           Margin="24,0,8,0"
+                                           Margin="20,0,8,0"
                                            VerticalAlignment="Center" />
                                 <TreeView x:Name="BranchTree"
                                           Grid.Row="2"
@@ -629,12 +710,12 @@
                                                      Tag="文本或哈希"
                                                      TextChanged="CommitFilterTextBox_TextChanged"
                                                      Padding="28,4,48,4" />
-                                            <TextBlock Text="⌕" FontFamily="Segoe UI Symbol"
-                                                       Foreground="{DynamicResource TertiaryTextBrush}"
-                                                       Margin="9,0,0,0"
-                                                       HorizontalAlignment="Left"
-                                                       VerticalAlignment="Center"
-                                                       IsHitTestVisible="False" />
+                                            <ic:FluentIcon Icon="Search" IconSize="Size16" FontSize="13"
+                                                           Foreground="{DynamicResource TertiaryTextBrush}"
+                                                           Margin="9,0,0,0"
+                                                           HorizontalAlignment="Left"
+                                                           VerticalAlignment="Center"
+                                                           IsHitTestVisible="False" />
                                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,3,0">
                                                 <Button x:Name="RegexButton" Width="22" Height="22" MinHeight="0"
                                                         Margin="0" Padding="0" Background="Transparent" BorderThickness="0"
@@ -658,20 +739,32 @@
                                             <ComboBoxItem Content="最近 30 天" Tag="month" />
                                             <ComboBoxItem Content="最近一年" Tag="year" />
                                         </ComboBox>
-                                        <Button Grid.Column="3" Content="路径⌄"
+                                        <Button Grid.Column="3"
                                                 Margin="4,4,0,4" Padding="5,2"
                                                 Background="Transparent" BorderThickness="0"
-                                                FontSize="12" Click="PathFilter_Click" />
+                                                FontSize="12" Click="PathFilter_Click">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="路径" />
+                                                <ic:FluentIcon Icon="ChevronDown" IconSize="Size12"
+                                                               FontSize="9" Margin="3,1,0,0" />
+                                            </StackPanel>
+                                        </Button>
                                         <Button Grid.Column="5" Style="{StaticResource MacToolbarButtonStyle}"
-                                                Width="24" Height="24" Content="⌘"
-                                                ToolTip="显示或隐藏提交图谱" Click="ToggleCommitGraph_Click" />
+                                                Width="24" Height="24"
+                                                ToolTip="显示或隐藏提交图谱" Click="ToggleCommitGraph_Click">
+                                            <ic:FluentIcon Icon="Connected" IconSize="Size16" FontSize="14" />
+                                        </Button>
                                         <Button Grid.Column="6" Style="{StaticResource MacToolbarButtonStyle}"
-                                                Width="24" Height="24" Content="↻"
+                                                Width="24" Height="24"
                                                 ToolTip="刷新" Click="Refresh_Click"
-                                                IsEnabled="{Binding HasSelectedRepository}" />
+                                                IsEnabled="{Binding HasSelectedRepository}">
+                                            <ic:FluentIcon Icon="ArrowClockwise" IconSize="Size16" FontSize="14" />
+                                        </Button>
                                         <Button Grid.Column="7" Style="{StaticResource MacToolbarButtonStyle}"
-                                                Width="24" Height="24" Content="◎"
-                                                ToolTip="转到哈希、分支或标签" Click="GoToRevision_Click" />
+                                                Width="24" Height="24"
+                                                ToolTip="转到哈希、分支或标签" Click="GoToRevision_Click">
+                                            <ic:FluentIcon Icon="Target" IconSize="Size16" FontSize="14" />
+                                        </Button>
                                     </Grid>
 
                                     <Border Grid.Row="1" Background="{DynamicResource PanelRaisedBrush}"
@@ -690,12 +783,18 @@
                                                    Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="3" Text="作者" FontSize="11"
                                                    Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="4" Content="日期 ↓"
+                                        <Button Grid.Column="4"
                                                 Padding="0" Margin="0,0,8,0" MinHeight="0"
                                                 Background="Transparent" BorderThickness="0"
                                                 Foreground="{DynamicResource MutedTextBrush}"
                                                 HorizontalAlignment="Right" FontSize="11"
-                                                Click="ToggleCommitSort_Click" />
+                                                Click="ToggleCommitSort_Click">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="日期" />
+                                                <ic:FluentIcon Icon="ArrowDown" IconSize="Size12"
+                                                               FontSize="9" Margin="4,1,0,0" />
+                                            </StackPanel>
+                                        </Button>
                                       </Grid>
                                     </Border>
 
@@ -731,10 +830,12 @@
                                                     <StackPanel x:Name="DecorationPanel"
                                                                 Grid.Column="2" Orientation="Horizontal"
                                                                 VerticalAlignment="Center" Margin="6,0,8,0">
-                                                        <TextBlock Text="◆" Foreground="{DynamicResource WarningBrush}"
-                                                                   FontSize="9" Margin="0,-1,-4,0" />
-                                                        <TextBlock Text="◆" Foreground="{DynamicResource SuccessBrush}"
-                                                                   FontSize="9" Margin="0,-1,4,0" />
+                                                        <ic:FluentIcon Icon="Tag" IconVariant="Filled"
+                                                                       Foreground="{DynamicResource WarningBrush}"
+                                                                       IconSize="Size12" FontSize="9" Margin="0,0,-3,0" />
+                                                        <ic:FluentIcon Icon="ArrowSplit" IconVariant="Filled"
+                                                                       Foreground="{DynamicResource SuccessBrush}"
+                                                                       IconSize="Size12" FontSize="9" Margin="0,0,4,0" />
                                                         <TextBlock Text="{Binding DecorationSummary}"
                                                                    FontFamily="Cascadia Mono, Consolas"
                                                                    FontSize="11"
@@ -805,8 +906,10 @@
                                                             <ColumnDefinition Width="*" />
                                                             <ColumnDefinition Width="Auto" />
                                                         </Grid.ColumnDefinitions>
-                                                        <TextBlock Text="●" Foreground="{DynamicResource AccentBrush}"
-                                                                   FontSize="10" VerticalAlignment="Center" />
+                                                        <ic:FluentIcon Icon="CircleSmall" IconVariant="Filled"
+                                                                       Foreground="{DynamicResource AccentBrush}"
+                                                                       IconSize="Size12" FontSize="10"
+                                                                       VerticalAlignment="Center" />
                                                         <TextBlock Grid.Column="1" Text="{Binding Path}"
                                                                    FontFamily="Cascadia Mono, Consolas" FontSize="12"
                                                                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
@@ -879,9 +982,12 @@
                                         <StackPanel Orientation="Horizontal">
                                             <Border Width="21" Height="21" CornerRadius="5"
                                                     Background="{DynamicResource AccentBrush}">
-                                                <TextBlock Text=">_" FontFamily="Consolas" FontSize="9"
-                                                           Foreground="White"
-                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <ic:FluentIcon Icon="WindowConsole"
+                                                               IconVariant="Filled"
+                                                               IconSize="Size16"
+                                                               FontSize="12"
+                                                               Foreground="White"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
                                             </Border>
                                             <TextBlock Text="终端" FontSize="13" FontWeight="SemiBold"
                                                        Margin="7,0,0,0" VerticalAlignment="Center" />
@@ -896,12 +1002,17 @@
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,7,0">
                                         <Button x:Name="ClearTerminalButton"
                                                 Style="{StaticResource MacToolbarButtonStyle}"
-                                                Content="⌫" ToolTip="清空终端"
-                                                Click="ClearTerminal_Click" />
+                                                ToolTip="清空终端"
+                                                Click="ClearTerminal_Click">
+                                            <ic:FluentIcon Icon="Delete" IconSize="Size16" FontSize="13" />
+                                        </Button>
                                         <Button x:Name="TerminalChevronButton"
                                                 Style="{StaticResource MacToolbarButtonStyle}"
-                                                Content="⌃" ToolTip="展开或收起终端"
-                                                Click="ToggleTerminal_Click" />
+                                                ToolTip="展开或收起终端"
+                                                Click="ToggleTerminal_Click">
+                                            <ic:FluentIcon x:Name="TerminalChevronIcon"
+                                                           Icon="ChevronUp" IconSize="Size16" FontSize="12" />
+                                        </Button>
                                     </StackPanel>
                                 </Grid>
                                 <TextBox x:Name="TerminalOutput" Grid.Row="1"
@@ -924,13 +1035,16 @@
                                              Tag="输入 Git 子命令，例如 status 或 git pull"
                                              Padding="28,5,8,5" Margin="9,6,0,6"
                                              KeyDown="TerminalInput_KeyDown" />
-                                    <TextBlock Text="❯" Foreground="{DynamicResource AccentBrush}"
-                                               FontFamily="Cascadia Mono, Consolas" FontWeight="Bold"
-                                               Margin="9,0,0,0" VerticalAlignment="Center"
-                                               IsHitTestVisible="False" />
+                                    <ic:FluentIcon Icon="ChevronRight"
+                                                   Foreground="{DynamicResource AccentBrush}"
+                                                   IconSize="Size16" FontSize="12"
+                                                   Margin="9,0,0,0" VerticalAlignment="Center"
+                                                   IsHitTestVisible="False" />
                                     <Button Grid.Column="1" Style="{StaticResource PrimaryButtonStyle}" Margin="0,6,7,6"
                                             Width="28" Height="28" MinHeight="0" Padding="0"
-                                            Content="↑" Click="RunTerminal_Click" />
+                                            Click="RunTerminal_Click">
+                                        <ic:FluentIcon Icon="ArrowUp" IconSize="Size16" FontSize="13" />
+                                    </Button>
                                 </Grid>
                             </Grid>
                         </Border>
@@ -960,8 +1074,20 @@
                                 <ColumnDefinition Width="10" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <Button x:Name="DarkThemeButton" Content="●  黑色" Click="SetDarkTheme_Click" />
-                            <Button x:Name="LightThemeButton" Grid.Column="2" Content="☼  白色" Click="SetLightTheme_Click" />
+                            <Button x:Name="DarkThemeButton" Click="SetDarkTheme_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <ic:FluentIcon Icon="WeatherMoon" IconVariant="Filled"
+                                                   IconSize="Size16" FontSize="13" Margin="0,0,6,0" />
+                                    <TextBlock Text="黑色" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="LightThemeButton" Grid.Column="2" Click="SetLightTheme_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <ic:FluentIcon Icon="WeatherSunny" IconVariant="Filled"
+                                                   IconSize="Size16" FontSize="13" Margin="0,0,6,0" />
+                                    <TextBlock Text="白色" />
+                                </StackPanel>
+                            </Button>
                         </Grid>
                         <Separator Background="{DynamicResource DividerBrush}" Margin="0,14" />
                         <TextBlock Text="自定义背景" FontSize="12" FontWeight="SemiBold"

@@ -23,8 +23,8 @@ public sealed record RepositorySummary(
     public string SyncLabel => Ahead == 0 && Behind == 0
         ? Upstream is null ? "无上游" : "已同步"
         : Ahead > 0 && Behind > 0
-            ? $"↑ {Ahead}  ↓ {Behind}"
-            : Ahead > 0 ? $"↑ {Ahead}" : $"↓ {Behind}";
+            ? $"领先 {Ahead} · 落后 {Behind}"
+            : Ahead > 0 ? $"领先 {Ahead}" : $"落后 {Behind}";
 
     public string GroupName => IsFavorite ? "收藏项目" : "未收藏项目";
 }
@@ -80,7 +80,7 @@ public sealed record BranchInfo(
     bool IsFavorite = false)
 {
     public string Id => $"{(IsRemote ? "remote" : "local")}:{Name}";
-    public string DisplayName => IsCurrent ? $"● {Name}" : Name;
+    public string DisplayName => Name;
     public string KindLabel => IsRemote ? "远程" : "本地";
     public string StatusText => IsRemote
         ? "远程"
@@ -89,8 +89,8 @@ public sealed record BranchInfo(
             : Ahead == 0 && Behind == 0
                 ? "已同步"
                 : Ahead > 0 && Behind > 0
-                    ? $"↑ {Ahead}  ↓ {Behind}"
-                    : Ahead > 0 ? $"↑ {Ahead}" : $"↓ {Behind}";
+                    ? $"领先 {Ahead} · 落后 {Behind}"
+                    : Ahead > 0 ? $"领先 {Ahead}" : $"落后 {Behind}";
 }
 
 /// <summary>
@@ -199,14 +199,6 @@ public sealed class ReferenceTreeNode : INotifyPropertyChanged
     public bool IsFavorite => Branch?.IsFavorite == true;
     public string SecondaryText => Branch?.StatusText ?? string.Empty;
     public bool CanSelect => Kind is ReferenceNodeKind.Branch or ReferenceNodeKind.Tag;
-    public string IconGlyph => Kind switch
-    {
-        ReferenceNodeKind.Section => string.Empty,
-        ReferenceNodeKind.Folder => "▱",
-        ReferenceNodeKind.Tag => "◆",
-        _ => "⑂"
-    };
-
     public bool IsExpanded
     {
         get => _isExpanded;

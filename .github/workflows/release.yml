@@ -73,7 +73,7 @@ jobs:
             gh release edit "${GITHUB_REF_NAME}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "GitLite ${GITHUB_REF_NAME}" \
-              --notes "Windows 客户端完整复原 macOS 三栏工作台、分支树、真实提交图、变更页和底部终端，并提供 macOS 通用版与 Windows x64 自包含发布包。"
+              --notes "Windows 客户端按 macOS 版校准 Logo 与全套矢量图标、三栏尺寸、字体和控件样式，并提供 macOS 通用版与 Windows x64 自包含发布包。"
             gh release upload "${GITHUB_REF_NAME}" dist/*.zip \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
@@ -82,5 +82,5 @@ jobs:
               --repo "${GITHUB_REPOSITORY}" \
               --verify-tag \
               --title "GitLite ${GITHUB_REF_NAME}" \
-              --notes "Windows 客户端完整复原 macOS 三栏工作台、分支树、真实提交图、变更页和底部终端，并提供 macOS 通用版与 Windows x64 自包含发布包。"
+              --notes "Windows 客户端按 macOS 版校准 Logo 与全套矢量图标、三栏尺寸、字体和控件样式，并提供 macOS 通用版与 Windows x64 自包含发布包。"
           fi

@@ -595,7 +595,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         return new ReferenceTreeNode
         {
             Id = branch.Id,
-            Name = branch.IsCurrent ? $"● {displayName}" : displayName,
+            Name = displayName,
             Kind = ReferenceNodeKind.Branch,
             Branch = branch
         };
@@ -1442,6 +1442,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         DarkThemeButton.Foreground = isDark ? Brushes.White : (Brush)FindResource("TextBrush");
         LightThemeButton.Background = !isDark ? (Brush)FindResource("AccentBrush") : (Brush)FindResource("PanelRaisedBrush");
         LightThemeButton.Foreground = !isDark ? Brushes.White : (Brush)FindResource("TextBrush");
+        ThemeModeIcon.Icon = isDark
+            ? FluentIcons.Common.Icon.WeatherMoon
+            : FluentIcons.Common.Icon.WeatherSunny;
         BackgroundWash.Opacity = BackgroundImage.Source is null ? 1 : (isDark ? 0.68 : 0.72);
         if (persist)
         {
@@ -1573,11 +1576,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>无返回值。</returns>
     private void ApplySavedLayout()
     {
-        if (_settings.LayoutVersion < 2)
+        if (_settings.LayoutVersion < 3)
         {
             _settings.RepositoryPaneWidth = 291;
             _settings.BranchPaneWidth = 209;
-            _settings.LayoutVersion = 2;
+            _settings.LayoutVersion = 3;
         }
         _lastRepositoryPaneWidth = Math.Clamp(_settings.RepositoryPaneWidth, 160, 480);
         _lastBranchPaneWidth = Math.Clamp(_settings.BranchPaneWidth, 180, 520);
@@ -1612,7 +1615,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _settings.RepositoryPaneCollapsed = _isRepositoryPaneCollapsed;
         _settings.BranchPaneCollapsed = _isBranchPaneCollapsed;
         _settings.TerminalExpanded = _isTerminalExpanded;
-        _settings.LayoutVersion = 2;
+        _settings.LayoutVersion = 3;
         _settings.UnfavoriteRepositoryPaths = Repositories
             .Where(repository => !repository.IsFavorite)
             .Select(repository => repository.Path)
@@ -1759,7 +1762,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         var expandedHeight = Math.Clamp(_settings.TerminalHeight, 130, 420);
         TerminalRow.Height = new GridLength(_isTerminalExpanded ? expandedHeight : 36);
-        TerminalChevronButton.Content = _isTerminalExpanded ? "⌄" : "⌃";
+        TerminalChevronIcon.Icon = _isTerminalExpanded
+            ? FluentIcons.Common.Icon.ChevronDown
+            : FluentIcons.Common.Icon.ChevronUp;
         ClearTerminalButton.Visibility = _isTerminalExpanded ? Visibility.Visible : Visibility.Collapsed;
     }
 
