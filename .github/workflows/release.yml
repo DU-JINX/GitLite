@@ -11,7 +11,7 @@ permissions:
 jobs:
   macos:
     name: 构建 macOS 通用版
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - name: 构建并校验 macOS 应用
