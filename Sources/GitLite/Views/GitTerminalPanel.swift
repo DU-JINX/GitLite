@@ -11,10 +11,10 @@ struct GitTerminalPanel: View {
     @FocusState private var isInputFocused: Bool
     @AppStorage("gitTerminalToolWindowExpanded") private var isExpanded = false
     @AppStorage("gitTerminalHeight") private var terminalHeight = 188.0
-    @State private var dragStartHeight: Double?
+    @ViewState private var dragStartHeight: Double?
     /// 拖动期间实时更新的终端高度，仅在拖动结束时写回持久化存储。
-    @State private var liveTerminalHeight: Double?
-    @State private var isResizeCursorPushed = false
+    @ViewState private var liveTerminalHeight: Double?
+    @ViewState private var isResizeCursorPushed = false
 
     private let minimumTerminalHeight = 150.0
     private let absoluteMaximumTerminalHeight = 640.0
@@ -526,8 +526,8 @@ private struct GitTerminalEntryOutputView: View {
     /// 运行中的记录最多渲染的行数，防止超长输出一次性铺满视图树。
     private static let maximumRenderedLines = 1_000
 
-    @State private var lines: [GitTerminalOutputLine] = []
-    @State private var truncatedLineCount = 0
+    @ViewState private var lines: [GitTerminalOutputLine] = []
+    @ViewState private var truncatedLineCount = 0
 
     var body: some View {
         Group {

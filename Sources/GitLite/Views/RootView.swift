@@ -5,15 +5,15 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isRepositoryListCollapsed = false
+    @ViewState private var isRepositoryListCollapsed = false
     @AppStorage("repositoryPaneWidth") private var storedRepositoryPaneWidth = 220.0
     @AppStorage("branchPaneWidth") private var storedBranchPaneWidth = 280.0
     @AppStorage("branchPaneCollapsed") private var isBranchPaneCollapsed = false
     /// 拖动期间实时更新的仓库面板宽度，仅在拖动结束时写回持久化存储。
-    @State private var repositoryPaneWidth = UserDefaults.standard
+    @ViewState private var repositoryPaneWidth = UserDefaults.standard
         .object(forKey: "repositoryPaneWidth") as? Double ?? 220.0
     /// 拖动期间实时更新的分支面板宽度，仅在拖动结束时写回持久化存储。
-    @State private var branchPaneWidth = UserDefaults.standard
+    @ViewState private var branchPaneWidth = UserDefaults.standard
         .object(forKey: "branchPaneWidth") as? Double ?? 280.0
 
     var body: some View {
@@ -35,7 +35,7 @@ struct RootView: View {
                     .frame(height: 52)
                 ThemeDivider()
                 GeometryReader { geometry in
-                    if model.selectedRepository != nil {
+                    if model.isFavoriteReportPresented || model.selectedRepository != nil {
                         // 收起时仓库侧只有 1 点静态分割线，展开时是 9 点可拖动分割条。
                         let dividerWidth: CGFloat = (isRepositoryListCollapsed ? 1 : 9) + 9
                         let contentMinimumWidth: CGFloat = 320
@@ -80,6 +80,9 @@ struct RootView: View {
                         let branchWidth = isBranchPaneCollapsed
                             ? min(branchRailWidth, branchMaximumWidth)
                             : expandedBranchWidth
+                        let contextWidth = model.isFavoriteReportPresented
+                            ? 0
+                            : branchWidth
 
                         HStack(spacing: 0) {
                             RepositoryListSidebarView(
@@ -107,7 +110,7 @@ struct RootView: View {
                                         min(
                                             480,
                                             geometry.size.width
-                                                - branchWidth
+                                                - contextWidth
                                                 - contentMinimumWidth
                                                 - dividerWidth
                                         )
@@ -120,50 +123,59 @@ struct RootView: View {
                                 )
                             }
 
-                            CompactContextSidebarView(
-                                isCollapsed: isBranchPaneCollapsed,
-                                onToggleCollapse: {
-                                    isBranchPaneCollapsed.toggle()
-                                }
-                            )
-                                .frame(width: branchWidth)
-                                .clipped()
-                                .animation(
-                                    .easeInOut(duration: 0.16),
-                                    value: isBranchPaneCollapsed
-                                )
-
-                            ResizableVerticalDivider(
-                                leadingWidth: Binding(
-                                    get: { branchWidth },
-                                    set: { proposedWidth in
-                                        if proposedWidth < 96 {
-                                            if !isBranchPaneCollapsed {
-                                                isBranchPaneCollapsed = true
-                                            }
-                                        } else {
-                                            if isBranchPaneCollapsed {
-                                                isBranchPaneCollapsed = false
-                                            }
-                                            branchPaneWidth = Double(proposedWidth)
-                                        }
+                            if model.isFavoriteReportPresented {
+                                FavoriteRepositoriesReportView()
+                                    .frame(
+                                        minWidth: contentMinimumWidth,
+                                        maxWidth: .infinity
+                                    )
+                                    .clipped()
+                            } else {
+                                CompactContextSidebarView(
+                                    isCollapsed: isBranchPaneCollapsed,
+                                    onToggleCollapse: {
+                                        isBranchPaneCollapsed.toggle()
                                     }
-                                ),
-                                minimumLeadingWidth: branchRailWidth,
-                                maximumLeadingWidth: branchMaximumWidth,
-                                defaultLeadingWidth: 280,
-                                collapseThreshold: 96,
-                                onDragEnded: {
-                                    storedBranchPaneWidth = branchPaneWidth
-                                }
-                            )
-
-                            RepositoryContentView()
-                                .frame(
-                                    minWidth: contentMinimumWidth,
-                                    maxWidth: .infinity
                                 )
-                                .clipped()
+                                    .frame(width: branchWidth)
+                                    .clipped()
+                                    .animation(
+                                        .easeInOut(duration: 0.16),
+                                        value: isBranchPaneCollapsed
+                                    )
+
+                                ResizableVerticalDivider(
+                                    leadingWidth: Binding(
+                                        get: { branchWidth },
+                                        set: { proposedWidth in
+                                            if proposedWidth < 96 {
+                                                if !isBranchPaneCollapsed {
+                                                    isBranchPaneCollapsed = true
+                                                }
+                                            } else {
+                                                if isBranchPaneCollapsed {
+                                                    isBranchPaneCollapsed = false
+                                                }
+                                                branchPaneWidth = Double(proposedWidth)
+                                            }
+                                        }
+                                    ),
+                                    minimumLeadingWidth: branchRailWidth,
+                                    maximumLeadingWidth: branchMaximumWidth,
+                                    defaultLeadingWidth: 280,
+                                    collapseThreshold: 96,
+                                    onDragEnded: {
+                                        storedBranchPaneWidth = branchPaneWidth
+                                    }
+                                )
+
+                                RepositoryContentView()
+                                    .frame(
+                                        minWidth: contentMinimumWidth,
+                                        maxWidth: .infinity
+                                    )
+                                    .clipped()
+                            }
                         }
                     } else {
                         EmptyWorkspaceView()
@@ -205,7 +217,7 @@ struct RootView: View {
 private struct TopBarView: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isAppearanceOpen = false
+    @ViewState private var isAppearanceOpen = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -456,7 +468,7 @@ private struct AppearanceSettingsView: View {
 private struct NoticeOverlay: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isErrorExpanded = false
+    @ViewState private var isErrorExpanded = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -464,9 +476,11 @@ private struct NoticeOverlay: View {
             HStack {
                 Spacer()
                 if let error = model.errorMessage {
+                    let content = GitErrorNoticeFormatter.content(for: error)
                     notice(
-                        title: "操作失败",
-                        text: error,
+                        title: content.title,
+                        text: content.summary,
+                        details: content.details,
                         icon: "exclamationmark.triangle.fill",
                         color: palette.danger,
                         allowsDetails: true
@@ -475,6 +489,7 @@ private struct NoticeOverlay: View {
                     notice(
                         title: "操作成功",
                         text: success,
+                        details: nil,
                         icon: "checkmark.circle.fill",
                         color: palette.success,
                         allowsDetails: false
@@ -498,7 +513,8 @@ private struct NoticeOverlay: View {
     ///
     /// - Parameters:
     ///   - title: 通知的简短状态标题。
-    ///   - text: 通知内容。
+    ///   - text: 默认展示的友好摘要。
+    ///   - details: 展开后展示并可复制的原始详情。
     ///   - icon: SF Symbols 图标名。
     ///   - color: 语义状态色。
     ///   - allowsDetails: 是否允许展开和复制完整内容。
@@ -506,14 +522,13 @@ private struct NoticeOverlay: View {
     private func notice(
         title: String,
         text: String,
+        details: String?,
         icon: String,
         color: Color,
         allowsDetails: Bool
     ) -> some View {
         let palette = ThemePalette(scheme: colorScheme)
-        let hasLongDetails = allowsDetails && (
-            text.count > 120 || text.contains("\n")
-        )
+        let hasLongDetails = allowsDetails && details != nil
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 9) {
@@ -558,7 +573,7 @@ private struct NoticeOverlay: View {
 
             if isErrorExpanded && hasLongDetails {
                 ScrollView {
-                    Text(text)
+                    Text(details ?? text)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(palette.primaryText)
                         .textSelection(.enabled)
@@ -576,7 +591,7 @@ private struct NoticeOverlay: View {
                 Text(text)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.primaryText)
-                    .lineLimit(hasLongDetails ? 2 : 4)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -590,7 +605,7 @@ private struct NoticeOverlay: View {
                     .font(.system(size: 10))
                     .foregroundStyle(palette.tertiaryText)
                     Spacer()
-                    Button(action: { copyNoticeText(text) }) {
+                    Button(action: { copyNoticeText(details ?? text) }) {
                         Label("复制", systemImage: "doc.on.doc")
                             .font(.system(size: 11, weight: .medium))
                     }

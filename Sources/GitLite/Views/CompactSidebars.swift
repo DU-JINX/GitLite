@@ -61,24 +61,24 @@ struct CompactContextSidebarView: View {
 
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isCreatingBranch = false
-    @State private var newBranchName = ""
-    @State private var showsLocalBranches = true
-    @State private var showsRemoteBranches = true
-    @State private var showsTags = true
-    @State private var showsOnlyMyBranches = false
-    @State private var showsBranchPaneSettings = false
-    @State private var expandedFolders: Set<String> = []
-    @State private var didInitializeFolderExpansion = false
-    @State private var branchPendingDeletion: GitBranch?
-    @State private var branchPendingRebase: GitBranch?
-    @State private var remoteBranchPendingDeletion: GitBranch?
-    @State private var branchPendingRename: GitBranch?
-    @State private var branchCreationBase: GitBranch?
-    @State private var renamedBranchName = ""
-    @State private var worktreeSourceBranch: GitBranch?
-    @State private var worktreePath = ""
-    @State private var worktreeNewBranchName = ""
+    @ViewState private var isCreatingBranch = false
+    @ViewState private var newBranchName = ""
+    @ViewState private var showsLocalBranches = true
+    @ViewState private var showsRemoteBranches = true
+    @ViewState private var showsTags = true
+    @ViewState private var showsOnlyMyBranches = false
+    @ViewState private var showsBranchPaneSettings = false
+    @ViewState private var expandedFolders: Set<String> = []
+    @ViewState private var didInitializeFolderExpansion = false
+    @ViewState private var branchPendingDeletion: GitBranch?
+    @ViewState private var branchPendingRebase: GitBranch?
+    @ViewState private var remoteBranchPendingDeletion: GitBranch?
+    @ViewState private var branchPendingRename: GitBranch?
+    @ViewState private var branchCreationBase: GitBranch?
+    @ViewState private var renamedBranchName = ""
+    @ViewState private var worktreeSourceBranch: GitBranch?
+    @ViewState private var worktreePath = ""
+    @ViewState private var worktreeNewBranchName = ""
     @AppStorage("branchGroupByDirectory") private var groupsBranchesByDirectory = true
     @AppStorage("branchShowTags") private var showsTagSection = true
     @AppStorage("gitTerminalToolWindowExpanded")
@@ -131,8 +131,8 @@ struct CompactContextSidebarView: View {
 
     /// 缓存的分支树节点：树构建包含递归分组与本地化排序，
     /// 只在输入变化时重建，避免每次 model 发布都全量重算。
-    @State private var cachedLocalTreeNodes: [BranchTreeNode] = []
-    @State private var cachedRemoteTreeNodes: [BranchTreeNode] = []
+    @ViewState private var cachedLocalTreeNodes: [BranchTreeNode] = []
+    @ViewState private var cachedRemoteTreeNodes: [BranchTreeNode] = []
 
     private var branchTreeCacheInputs: BranchTreeCacheInputs {
         BranchTreeCacheInputs(
@@ -332,7 +332,8 @@ struct CompactContextSidebarView: View {
         let hasSelection = selectedBranch != nil
         let canChangeRepository = !model.isRunningCommand
         let canOperateSelection = hasSelection && canChangeRepository
-        let canTransferSelectedBranch = selectedBranch?.isRemote == false && canChangeRepository
+        let canTransferSelectedBranch = selectedBranch?.isRemote == false
+            && model.synchronizationBlockReason == nil
         let canDelete = selectedBranch?.isCurrent == false && canChangeRepository
         let canCompare = selectedBranch?.isCurrent == false
         let hasMyBranches = !(model.details?.myBranchIDs.isEmpty ?? true)
@@ -361,8 +362,8 @@ struct CompactContextSidebarView: View {
 
             CompactSidebarRailButton(
                 icon: "arrow.down.left",
-                helpText: selectedBranch.map {
-                    "拉取 \($0.name)"
+                helpText: model.synchronizationBlockReason ?? selectedBranch.map {
+                    $0.isCurrent ? "拉取 \($0.name)（合并，不变基）" : "更新 \($0.name)（仅快进）"
                 } ?? "请先选择本地分支",
                 isEnabled: canTransferSelectedBranch,
                 palette: palette
@@ -405,7 +406,7 @@ struct CompactContextSidebarView: View {
 
             CompactSidebarRailButton(
                 icon: "arrow.up.right",
-                helpText: selectedBranch.map {
+                helpText: model.synchronizationBlockReason ?? selectedBranch.map {
                     "推送 \($0.name)"
                 } ?? "请先选择本地分支",
                 isEnabled: canTransferSelectedBranch,
@@ -1084,12 +1085,14 @@ struct CompactContextSidebarView: View {
     /// - Returns: 当前分支可执行的 Git 操作菜单。
     @ViewBuilder
     private func currentBranchMenu(_ branch: GitBranch) -> some View {
-        Button("拉取") {
+        Button("拉取（合并）") {
             model.pullSelectedRepository()
         }
+        .disabled(model.synchronizationBlockReason != nil)
         Button("推送") {
             model.pushSelectedRepository()
         }
+        .disabled(model.synchronizationBlockReason != nil)
         Button("获取") {
             model.fetchSelectedRepository()
         }
@@ -1124,9 +1127,10 @@ struct CompactContextSidebarView: View {
         Button("签出并变基到 '\(currentLocalBranch?.name ?? "HEAD")'") {
             model.checkoutAndRebase(branch: branch)
         }
-        Button("签出并更新") {
+        Button("签出并更新（合并）") {
             model.checkoutAndUpdate(branch: branch)
         }
+        .disabled(model.synchronizationBlockReason != nil)
         Divider()
         Button("与 '\(currentLocalBranch?.name ?? "HEAD")' 比较") {
             model.compareWithCurrent(branch)
@@ -1149,9 +1153,11 @@ struct CompactContextSidebarView: View {
         Button("更新") {
             model.update(branch: branch)
         }
+        .disabled(model.synchronizationBlockReason != nil)
         Button("推送…") {
             model.push(branch: branch)
         }
+        .disabled(model.synchronizationBlockReason != nil)
         if let upstream = branch.upstream {
             Menu("跟踪的分支 '\(upstream)'") {
                 Button("在日志中显示") {
@@ -1291,7 +1297,7 @@ private struct CompactSidebarRailButton: View {
     var isActive = false
     let action: () -> Void
 
-    @State private var isHovering = false
+    @ViewState private var isHovering = false
 
     var body: some View {
         Button {
@@ -1533,20 +1539,26 @@ private struct CompactBranchRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if !branch.isRemote {
-                    if branch.behind > 0 {
+                    if branch.ahead == nil || branch.behind == nil {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(palette.danger)
+                            .help(branch.statusText)
+                            .accessibilityLabel(branch.statusText)
+                    }
+                    if let behind = branch.behind, behind > 0 {
                         branchTrackingStatus(
                             kind: .incoming,
-                            count: branch.behind,
+                            count: behind,
                             color: palette.accent,
-                            helpText: "Pull · 落后 \(branch.behind) 个提交"
+                            helpText: "Pull · 落后 \(behind) 个提交"
                         )
                     }
-                    if branch.ahead > 0 {
+                    if let ahead = branch.ahead, ahead > 0 {
                         branchTrackingStatus(
                             kind: .outgoing,
-                            count: branch.ahead,
+                            count: ahead,
                             color: palette.success,
-                            helpText: "Push · 领先 \(branch.ahead) 个提交"
+                            helpText: "Push · 领先 \(ahead) 个提交"
                         )
                     }
                     if branch.behind == 0,

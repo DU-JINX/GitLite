@@ -6,9 +6,9 @@ struct RepositoryListSidebarView: View {
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
     @Binding var isCollapsed: Bool
-    @State private var showsUnfavoriteRepositories = false
-    @State private var keywordEditorRepository: RepositorySummary?
-    @State private var keywordDraft = ""
+    @ViewState private var showsUnfavoriteRepositories = false
+    @ViewState private var keywordEditorRepository: RepositorySummary?
+    @ViewState private var keywordDraft = ""
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)
@@ -52,6 +52,7 @@ struct RepositoryListSidebarView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Spacer()
+                favoriteReportButton()
                 Button {
                     model.refreshWorkspace()
                 } label: {
@@ -138,6 +139,9 @@ struct RepositoryListSidebarView: View {
             .help("展开仓库列表")
             .frame(height: 44)
 
+            favoriteReportButton()
+                .frame(height: 44)
+
             ThemeDivider()
 
             ScrollView {
@@ -196,6 +200,32 @@ struct RepositoryListSidebarView: View {
                 .padding(.vertical, 10)
             }
 
+        }
+    }
+
+    /// 构建收藏项目报表入口，并用高亮状态表达当前所在页面。
+    ///
+    /// - Returns: 仅使用折线图图标的收藏项目级报表按钮。
+    @ViewBuilder
+    private func favoriteReportButton() -> some View {
+        if model.isFavoriteReportPresented {
+            Button {
+                model.toggleFavoriteReport()
+            } label: {
+                Image(systemName: "chart.xyaxis.line")
+            }
+            .buttonStyle(PrimaryIconButtonStyle())
+            .help("返回仓库视图")
+            .accessibilityLabel("返回仓库视图")
+        } else {
+            Button {
+                model.toggleFavoriteReport()
+            } label: {
+                Image(systemName: "chart.xyaxis.line")
+            }
+            .buttonStyle(IconButtonStyle())
+            .help("收藏项目统计")
+            .accessibilityLabel("收藏项目统计")
         }
     }
 
@@ -393,24 +423,22 @@ private struct RepositoryListRow: View {
                             helpText: "\(repository.changedFiles) 项未提交变更"
                         )
                     }
-                    if repository.behind > 0 {
-                        IdeaStatusIcon(
-                            kind: .incoming,
-                            helpText: "Pull · 落后 \(repository.behind) 个提交"
-                        )
-                    }
-                    if repository.ahead > 0 {
-                        IdeaStatusIcon(
-                            kind: .outgoing,
-                            helpText: "Push · 领先 \(repository.ahead) 个提交"
-                        )
-                    }
-                    if repository.behind == 0, repository.ahead == 0 {
-                        StatusIcon(
-                            systemName: syncIcon,
-                            color: syncColor(palette: palette),
-                            helpText: syncHelpText
-                        )
+                    if let failure = repository.syncError {
+                        StatusIcon(systemName: "exclamationmark.triangle.fill", color: palette.danger, helpText: failure)
+                    } else if let ahead = repository.ahead, let behind = repository.behind {
+                        if behind > 0 {
+                            IdeaStatusIcon(kind: .incoming, helpText: "Pull · 落后 \(behind) 个提交")
+                        }
+                        if ahead > 0 {
+                            IdeaStatusIcon(kind: .outgoing, helpText: "Push · 领先 \(ahead) 个提交")
+                        }
+                        if behind == 0, ahead == 0 {
+                            StatusIcon(
+                                systemName: repository.upstream == nil ? "link.badge.plus" : "checkmark.circle.fill",
+                                color: repository.upstream == nil ? palette.tertiaryText : palette.success,
+                                helpText: repository.syncLabel
+                            )
+                        }
                     }
                 }
                 }
@@ -473,42 +501,5 @@ private struct RepositoryListRow: View {
             return status
         }
         return "\(status) · \(repository.conflictedFiles) 个冲突"
-    }
-
-    /// 根据仓库同步状态返回语义颜色。
-    ///
-    /// - Parameter palette: 当前主题颜色。
-    /// - Returns: 仓库同步状态对应的主题颜色。
-    private func syncColor(palette: ThemePalette) -> Color {
-        if repository.behind > 0 {
-            return palette.warning
-        }
-        if repository.ahead > 0 {
-            return palette.accent
-        }
-        return repository.upstream == nil ? palette.tertiaryText : palette.success
-    }
-
-    /// 根据仓库同步状态返回 SF Symbols 图标。
-    ///
-    /// - Returns: 仓库同步状态对应的图标名称。
-    private var syncIcon: String {
-        return repository.upstream == nil ? "link.badge.plus" : "checkmark.circle.fill"
-    }
-
-    /// 根据仓库同步状态生成悬浮说明。
-    ///
-    /// - Returns: 领先、落后或上游状态说明。
-    private var syncHelpText: String {
-        if repository.ahead > 0, repository.behind > 0 {
-            return "领先 \(repository.ahead)，落后 \(repository.behind)"
-        }
-        if repository.behind > 0 {
-            return "落后上游 \(repository.behind) 个提交"
-        }
-        if repository.ahead > 0 {
-            return "领先上游 \(repository.ahead) 个提交"
-        }
-        return repository.upstream == nil ? "未设置上游" : "已同步"
     }
 }

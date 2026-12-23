@@ -1,5 +1,8 @@
 import SwiftUI
 
+/// 显式使用 SwiftUI 的属性包装器。部分独立命令行工具的 SDK 声明了同名宏但未附带宏插件。
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 /// GitLite 的语义化颜色集合。
 struct ThemePalette {
     let background: Color
@@ -395,9 +398,9 @@ struct ResizableVerticalDivider: View {
 
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var dragOriginWidth: CGFloat?
-    @State private var lastExpandedWidth: CGFloat?
-    @State private var isCursorPushed = false
+    @ViewState private var dragOriginWidth: CGFloat?
+    @ViewState private var lastExpandedWidth: CGFloat?
+    @ViewState private var isCursorPushed = false
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)

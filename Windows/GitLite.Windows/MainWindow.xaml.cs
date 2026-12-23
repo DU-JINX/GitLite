@@ -54,6 +54,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private string _dateFilter = "all";
     private string _logPathFilter = string.Empty;
     private int _busyOperationCount;
+    private const int TerminalCharacterLimit = 300_000;
     private bool _suppressRepositorySelection;
     private bool _suppressLogFilterEvents;
     private bool _isDarkTheme;
@@ -451,7 +452,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             return;
         }
-        SelectedRepository = RepositoryList.SelectedItem as RepositorySummary;
+        var next = RepositoryList.SelectedItem as RepositorySummary;
+        if (next?.Path != SelectedRepository?.Path)
+        {
+            _detailsSource?.Cancel();
+            _diffSource?.Cancel();
+            ClearRepositoryDetails();
+            AmendCommitCheckBox.IsChecked = false;
+        }
+        SelectedRepository = next;
         if (SelectedRepository is null)
         {
             ClearRepositoryDetails();
@@ -463,8 +472,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <summary>
     /// 从 Git 并行读取当前仓库的完整界面数据。
     /// </summary>
+    /// <param name="propagateError">写入后的刷新失败时，是否交由调用方统一报告。</param>
     /// <returns>表示读取完成的任务。</returns>
-    private async Task LoadSelectedRepositoryAsync()
+    private async Task LoadSelectedRepositoryAsync(bool propagateError = false)
     {
         var repository = SelectedRepository;
         if (repository is null)
@@ -483,10 +493,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 repository.Path,
                 token,
                 _settings.ShowIgnoredChanges);
-            if (SelectedRepository?.Path != repository.Path)
+            if (token.IsCancellationRequested || SelectedRepository?.Path != repository.Path)
             {
                 return;
             }
+            _diffSource?.Cancel();
             var favoriteBranchIds = _settings.FavoriteBranchIds.ToHashSet(StringComparer.Ordinal);
             _branches.Clear();
             _branches.AddRange(details.Branches.Select(branch => branch with
@@ -517,12 +528,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             }
             StatusMessage = $"{details.Summary.Name} · {details.Summary.Branch} · {details.Changes.Count} 个变更";
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             // 快速切换仓库时旧读取被取消，无需覆盖新仓库状态。
         }
         catch (Exception exception)
         {
+            if (token.IsCancellationRequested || SelectedRepository?.Path != repository.Path) return;
+            if (propagateError) throw;
             ShowError("读取仓库失败", exception.Message);
         }
         finally
@@ -1203,24 +1216,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>表示推送完成的任务。</returns>
     private async Task PushBranchAsync(BranchInfo branch)
     {
-        if (branch.IsRemote || SelectedRepository is null)
-        {
-            return;
-        }
-        if (branch.IsCurrent && branch.Upstream is not null)
-        {
-            await RunMutationAsync(["push"], "Push 完成。");
-            return;
-        }
-        var remote = branch.Upstream?.Split('/', 2)[0]
-                     ?? SelectedRepository.RemoteNames.FirstOrDefault(name => name == "origin")
-                     ?? SelectedRepository.RemoteNames.FirstOrDefault();
-        if (remote is null)
-        {
-            ShowError("无法推送分支", "仓库没有可用远程。");
-            return;
-        }
-        await RunMutationAsync(["push", "--set-upstream", remote, branch.Name], $"已推送 {branch.Name}。");
+        if (branch.IsRemote || SelectedRepository is not { } repository) return;
+        var arguments = BuildPushArguments(repository, branch.Name, branch.Upstream);
+        if (arguments is not null)
+            await RunMutationAsync(arguments, $"已推送 {branch.Name}。", target: repository);
     }
 
     /// <summary>
@@ -1407,7 +1406,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         BeginBusy($"正在比较 {branch.Name}……");
         try
         {
-            var result = await _gitService.RunAsync(repository.Path, ["diff", "--no-color", $"HEAD...{branch.Name}"]);
+            var result = await _gitService.RunAsync(repository.Path,
+                ["diff", "--no-ext-diff", "--no-color", $"HEAD...{branch.Name}"], limitOutput: true);
+            if (SelectedRepository?.Path != repository.Path) return;
             AppendTerminal(result);
             if (!result.IsSuccess)
             {
@@ -1443,26 +1444,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>无返回值。</returns>
     private async void PushBranch_Click(object sender, RoutedEventArgs e)
     {
-        var branch = SelectedReference?.Branch;
-        var repository = SelectedRepository;
-        if (branch is null || repository is null || branch.IsRemote)
-        {
-            return;
-        }
-        if (branch.IsCurrent)
-        {
-            await RunMutationAsync(["push"], "Push 完成。");
-            return;
-        }
-        var remote = branch.Upstream?.Split('/', 2)[0]
-                     ?? repository.RemoteNames.FirstOrDefault(name => name == "origin")
-                     ?? repository.RemoteNames.FirstOrDefault();
-        if (remote is null)
-        {
-            ShowError("无法推送分支", "仓库没有可用远程。");
-            return;
-        }
-        await RunMutationAsync(["push", remote, branch.Name], $"已推送 {branch.Name}。");
+        if (SelectedReference?.Branch is { } branch) await PushBranchAsync(branch);
     }
 
     /// <summary>
@@ -2278,16 +2260,19 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _diffSource?.Cancel();
         _diffSource?.Dispose();
         _diffSource = new CancellationTokenSource();
+        var token = _diffSource.Token;
         SelectedChangePath = change.Path;
         SelectedChangeStatus = scope == ChangeDiffScope.Staged ? "已暂存" : change.StatusLabel;
         DiffText.Text = "正在读取 Diff……";
         try
         {
-            DiffText.Text = await _gitService.GetDiffAsync(
+            var preview = await _gitService.GetDiffAsync(
                 repository.Path,
                 change,
                 scope,
-                _diffSource.Token);
+                token);
+            if (token.IsCancellationRequested || SelectedRepository?.Path != repository.Path) return;
+            DiffText.Text = preview;
             if (string.IsNullOrEmpty(DiffText.Text))
             {
                 DiffText.Text = "该文件在当前区域没有可显示的差异。";
@@ -2299,7 +2284,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         catch (Exception exception)
         {
-            DiffText.Text = $"读取 Diff 失败：{exception.Message}";
+            if (!token.IsCancellationRequested && SelectedRepository?.Path == repository.Path)
+                DiffText.Text = $"读取 Diff 失败：{exception.Message}";
         }
     }
 
@@ -2316,20 +2302,26 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             return;
         }
-        var paths = EnumerateChangeFiles(node)
-            .Select(change => change.Path)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-        if (paths.Length == 0)
+        await StageChangesAsync(EnumerateChangeFiles(node).ToArray(), node.Scope);
+    }
+
+    /// <summary>统一处理单文件、整组及右键入口，强制加入忽略项前单独确认。</summary>
+    /// <param name="changes">同一分组中选中的文件。</param>
+    /// <param name="scope">当前操作区域。</param>
+    /// <returns>等待实际操作和状态刷新完成的任务。</returns>
+    private async Task StageChangesAsync(WorkingTreeChange[] changes, ChangeDiffScope scope)
+    {
+        if (SelectedRepository is not { } repository || changes.Length == 0) return;
+        var ignored = scope == ChangeDiffScope.Unstaged && changes.All(change => change.IsIgnored);
+        if (ignored && System.Windows.MessageBox.Show(this,
+                $"将强制暂存 {changes.Length} 个忽略项，目录中的文件也可能被加入提交。继续吗？",
+                "确认暂存忽略项", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK)
         {
             return;
         }
-        var arguments = node.Scope == ChangeDiffScope.Staged
-            ? new List<string> { "restore", "--staged", "--" }
-            : new List<string> { "add", "--" };
-        arguments.AddRange(paths);
-        var action = node.Scope == ChangeDiffScope.Staged ? "取消暂存" : "暂存";
-        await RunMutationAsync(arguments, $"已{action} {paths.Length} 个文件。", false);
+        var action = scope == ChangeDiffScope.Staged ? "取消暂存" : "暂存";
+        await RunMutationAsync(GitService.StageArguments(changes, scope, repository.HasCommits),
+            $"已{action} {changes.Length} 个文件。", target: repository);
     }
 
     /// <summary>
@@ -2415,13 +2407,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             return;
         }
-        var arguments = _selectedChangeNode.Scope == ChangeDiffScope.Staged
-            ? new[] { "restore", "--staged", "--", change.Path }
-            : new[] { "add", "--", change.Path };
-        var message = _selectedChangeNode.Scope == ChangeDiffScope.Staged
-            ? $"已取消暂存 {change.Path}。"
-            : $"已暂存 {change.Path}。";
-        await RunMutationAsync(arguments, message, false);
+        await StageChangesAsync([change], _selectedChangeNode.Scope);
     }
 
     /// <summary>
@@ -2460,76 +2446,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>表示处理完成的任务。</returns>
     private async Task DiscardChangeAsync(WorkingTreeChange change, ChangeDiffScope scope)
     {
-        // 1. 冲突状态不自动选边，避免撤销时覆盖用户的合并结果。
+        if (SelectedRepository is not { } repository) return;
         if (change.IsConflicted)
         {
             ShowError("无法撤销", $"{change.Path} 处于合并冲突状态，请先解决冲突或中止当前 Git 操作。");
             return;
         }
-        // 2. 先展示与实际影响范围一致的确认信息。
-        var stagedWithoutHead = scope == ChangeDiffScope.Staged && SelectedRepository is { HasCommits: false };
-        var permanentlyDeletes = change.IsUntracked || change.IsIgnored || stagedWithoutHead;
-        var prompt = stagedWithoutHead
-            ? $"当前仓库还没有 HEAD；{change.Path} 将从暂存区和工作区永久删除。继续吗？"
-            : permanentlyDeletes
-            ? $"{change.Path} 不受 Git 版本管理，将被永久删除且无法恢复。继续吗？"
-            : scope == ChangeDiffScope.Staged
-                ? $"将把 {change.Path} 的暂存区和工作区修改都恢复到 HEAD。继续吗？"
-                : $"将撤销 {change.Path} 的工作区修改。继续吗？";
-        if (System.Windows.MessageBox.Show(
-                this,
-                prompt,
-                permanentlyDeletes ? "永久删除文件" : "撤销文件修改",
-                MessageBoxButton.OKCancel,
-                MessageBoxImage.Warning) != MessageBoxResult.OK)
+        var plan = new DiscardPlan(repository, change, scope);
+        if (System.Windows.MessageBox.Show(this, plan.Confirmation(),
+                plan.RemovesFile ? "删除文件" : "撤销文件修改",
+                MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK)
         {
             return;
         }
-        // 3. 按未跟踪、忽略、暂存和未暂存四类状态生成精确命令。
-        string[] arguments;
-        if (change.IsIgnored || change.IsUntracked)
+        await RunExclusiveAsync(repository, async () =>
         {
-            if (scope != ChangeDiffScope.Unstaged)
-            {
-                ShowError("无法撤销", $"{change.Path} 不在暂存区，无法撤销暂存修改。");
-                return;
-            }
-            arguments = change.IsIgnored
-                ? ["clean", "-fdX", "--", change.Path]
-                : ["clean", "-fd", "--", change.Path];
-        }
-        else if (scope == ChangeDiffScope.Staged)
-        {
-            if (!change.HasStagedChanges || SelectedRepository is null)
-            {
-                ShowError("无法撤销", $"{change.Path} 没有可撤销的暂存修改。");
-                return;
-            }
-            if (SelectedRepository.HasCommits)
-            {
-                var paths = new List<string> { change.Path };
-                if (change.OriginalPath is { } originalPath && originalPath != change.Path)
-                {
-                    paths.Add(originalPath);
-                }
-                arguments = ["restore", "--source=HEAD", "--staged", "--worktree", "--", .. paths];
-            }
-            else
-            {
-                arguments = ["rm", "-r", "-f", "--", change.Path];
-            }
-        }
-        else
-        {
-            if (!change.HasUnstagedChanges)
-            {
-                ShowError("无法撤销", $"{change.Path} 没有可撤销的工作区修改。");
-                return;
-            }
-            arguments = ["restore", "--worktree", "--", change.Path];
-        }
-        // 4. 仅执行通过状态校验的真实 Git 命令，并在完成后刷新界面。
-        await RunMutationAsync(arguments, permanentlyDeletes ? $"已删除 {change.Path}。" : $"已撤销 {change.Path} 的修改。", false);
+            var arguments = await _gitService.DiscardArgumentsAsync(plan);
+            await ExecuteCommandAsync(repository, arguments);
+        }, plan.RemovesFile ? $"已删除 {change.Path}。" : $"已撤销 {change.Path} 的修改。");
     }
 
     /// <summary>
@@ -2673,7 +2607,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     /// <returns>表示提交和可选推送完成的任务。</returns>
     private async Task CommitAsync(bool pushAfter)
     {
-        var repository = SelectedRepository;
+        // 1. 先固定仓库、分支、消息和推送目标。
+        if (SelectedRepository is not { } repository) return;
         var message = CommitMessageTextBox.Text.Trim();
         var amend = AmendCommitCheckBox.IsChecked == true;
         if (message.Length == 0 && !amend)
@@ -2681,11 +2616,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             ShowError("无法提交", "请输入提交信息。");
             return;
         }
-        if (pushAfter && repository?.IsDetached == true)
+        if (pushAfter && repository.IsDetached)
         {
             ShowError("无法提交并推送", "Detached HEAD 可以提交，但不能直接推送；请先创建本地分支。");
             return;
         }
+        var pushArguments = pushAfter ? BuildPushArguments(repository, repository.Branch, repository.Upstream) : null;
+        if (pushAfter && pushArguments is null) return;
+        // 2. 修正提交只影响本地 commit，不自动强制更新远程。
         var commitArguments = new List<string> { "commit" };
         if (amend)
         {
@@ -2699,49 +2637,66 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             commitArguments.AddRange(["-m", message]);
         }
-        if (!await RunMutationAsync(commitArguments, "提交完成。", false))
+        await RunExclusiveAsync(repository, async () =>
         {
-            return;
-        }
-        CommitMessageTextBox.Clear();
-        if (!pushAfter || SelectedRepository is null)
-        {
-            return;
-        }
-        var pushArguments = BuildCurrentPushArguments(SelectedRepository, amend);
-        if (pushArguments is null)
-        {
-            return;
-        }
-        await RunMutationAsync(pushArguments, "提交并推送完成。", false);
+            // 3. 提交前核对分支，成功后仅清理本仓库未被继续编辑的草稿。
+            await _gitService.VerifyTargetAsync(repository);
+            await ExecuteCommandAsync(repository, commitArguments);
+            if (SelectedRepository?.Path == repository.Path && CommitMessageTextBox.Text.Trim() == message)
+            {
+                CommitMessageTextBox.Clear();
+                AmendCommitCheckBox.IsChecked = false;
+            }
+            if (pushArguments is null) return;
+
+            // 4. 即使用户切仓，也只推送原仓库本次提交。外部切换分支时终止。
+            await _gitService.VerifyTargetAsync(repository, afterCommit: true);
+            await ExecuteCommandAsync(repository, pushArguments);
+        }, pushAfter ? "提交并推送完成。" : "提交完成。");
     }
 
-    /// <summary>
-    /// 根据当前上游状态生成普通推送或首次设置上游参数。
-    /// </summary>
-    /// <param name="repository">当前仓库摘要。</param>
-    /// <param name="forceWithLease">修正提交后是否使用安全强推。</param>
-    /// <returns>可执行的推送参数；没有远程时返回空值。</returns>
-    private IReadOnlyList<string>? BuildCurrentPushArguments(RepositorySummary repository, bool forceWithLease)
+    /// <summary>明确推送的单个源分支、远程和目标分支，禁止隐式强推。</summary>
+    /// <param name="repository">分支所属的原始仓库。</param>
+    /// <param name="branch">本地分支名。</param>
+    /// <param name="upstream">已配置的上游跟踪引用，首次推送为空。</param>
+    /// <returns>普通推送参数，目标无法确定时提示并返回空。</returns>
+    private IReadOnlyList<string>? BuildPushArguments(RepositorySummary repository, string branch, string? upstream)
     {
-        var arguments = new List<string> { "push" };
-        if (forceWithLease)
+        // 1. 当前分支使用 Git 实际解析出的推送远程，不能默认把 fork 的修改写到上游。
+        var remotes = repository.RemoteNames;
+        var current = branch == repository.Branch;
+        var remote = current ? repository.PushRemote : null;
+        remote ??= upstream is null
+            ? remotes.FirstOrDefault(name => name == "origin") ?? (remotes.Count == 1 ? remotes[0] : null)
+            : remotes.OrderByDescending(name => name.Length)
+                .FirstOrDefault(name => upstream.StartsWith(name + "/", StringComparison.Ordinal));
+        if (remote is null || !remotes.Contains(remote))
         {
-            arguments.Add("--force-with-lease");
-        }
-        if (!string.IsNullOrWhiteSpace(repository.Upstream))
-        {
-            return arguments;
-        }
-        var remote = repository.RemoteNames.FirstOrDefault(name => name == "origin")
-                     ?? repository.RemoteNames.FirstOrDefault();
-        if (remote is null)
-        {
-            ShowError("无法推送", "当前仓库没有可用远程。");
+            ShowError("无法推送", "不能唯一确定远程，请在终端明确指定推送目标。");
             return null;
         }
-        arguments.AddRange(["--set-upstream", remote, repository.Branch]);
-        return arguments;
+        // 2. 非当前分支按菜单选中的上游操作，首次发布使用同名分支。
+        var destination = branch;
+        if (upstream is not null && current)
+        {
+            var prefix = $"refs/remotes/{remote}/";
+            if (repository.PushTrackingRef is not { } reference ||
+                !reference.StartsWith(prefix, StringComparison.Ordinal) || reference.Length <= prefix.Length)
+            {
+                ShowError("无法推送", "Git 无法唯一确定推送分支，请在终端明确指定远程和目标分支。");
+                return null;
+            }
+            destination = reference[prefix.Length..];
+        }
+        else if (upstream is not null)
+        {
+            destination = upstream[(remote.Length + 1)..];
+        }
+        // 3. 使用明确的普通 refspec，不接受默认配置中可能存在的强推或多分支规则。
+        var refspec = $"refs/heads/{branch}:refs/heads/{destination}";
+        return upstream is null
+            ? ["push", "--set-upstream", remote, refspec]
+            : ["push", remote, refspec];
     }
 
     /// <summary>
@@ -2859,70 +2814,110 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             ShowError("无法执行命令", validationError);
             return;
         }
-        TerminalInput.Clear();
-        _isTerminalExpanded = true;
-        ApplyTerminalState();
-        BeginBusy("正在执行 Git 命令……");
-        try
+        await RunExclusiveAsync(repository, async () =>
         {
-            var result = await _gitService.RunAsync(repository.Path, arguments);
-            AppendTerminal(result);
-            StatusMessage = result.IsSuccess ? "命令执行完成。" : $"命令失败，退出码 {result.ExitCode}。";
-            if (result.IsSuccess && arguments[0] is not "show" and not "diff" and not "log")
-            {
-                await LoadSelectedRepositoryAsync();
-            }
-        }
-        finally
-        {
-            EndBusy();
-        }
+            TerminalInput.Clear();
+            _isTerminalExpanded = true;
+            ApplyTerminalState();
+            await ExecuteCommandAsync(repository, arguments);
+        }, "命令执行完成。");
     }
 
-    /// <summary>
-    /// 在当前仓库执行会改变状态的 Git 命令并统一刷新界面。
-    /// </summary>
-    /// <param name="arguments">不包含 git 的参数列表。</param>
-    /// <param name="successMessage">命令成功后显示的状态文本。</param>
-    /// <param name="confirmDestructive">是否在执行前显示确认对话框。</param>
-    /// <returns>命令成功时返回 true。</returns>
-    private async Task<bool> RunMutationAsync(
+    /// <summary>执行单条界面写命令，始终使用确认时的仓库。</summary>
+    /// <param name="arguments">不含 git 的命令参数。</param>
+    /// <param name="successMessage">操作成功时的状态栏文字。</param>
+    /// <param name="confirmDestructive">是否需要弹出确认对话框。</param>
+    /// <param name="target">已在调用处确认的仓库，未指定时在当前入口绑定。</param>
+    /// <returns>包含命令和状态刷新在内的任务。</returns>
+    private async Task RunMutationAsync(
         IReadOnlyList<string> arguments,
         string successMessage,
-        bool confirmDestructive = false)
+        bool confirmDestructive = false,
+        RepositorySummary? target = null)
     {
-        var repository = SelectedRepository;
-        if (repository is null)
-        {
-            return false;
-        }
+        var repository = target ?? SelectedRepository;
+        if (repository is null) return;
         if (confirmDestructive && System.Windows.MessageBox.Show(
-                this,
-                $"确定执行 git {string.Join(' ', arguments)}？",
-                "确认 Git 操作",
-                MessageBoxButton.OKCancel,
-                MessageBoxImage.Warning) != MessageBoxResult.OK)
+                this, $"确定执行 git {string.Join(' ', arguments)}？", "确认 Git 操作",
+                MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK)
         {
-            return false;
+            return;
         }
-        BeginBusy("正在执行 Git 操作……");
+        await RunExclusiveAsync(repository, async () =>
+        {
+            if (arguments[0] == "push") await _gitService.VerifyTargetAsync(repository);
+            await ExecuteCommandAsync(repository, arguments);
+        }, successMessage);
+    }
+
+    /// <summary>在原仓库执行并记录单个步骤，失败时停止后续步骤。</summary>
+    /// <param name="repository">操作发起时锁定的仓库。</param>
+    /// <param name="arguments">Git 命令参数。</param>
+    /// <returns>命令执行任务，失败时保留原始错误。</returns>
+    private async Task ExecuteCommandAsync(RepositorySummary repository, IReadOnlyList<string> arguments)
+    {
+        var result = await _gitService.RunAsync(repository.Path, arguments, limitOutput: true);
+        AppendTerminal(result);
+        if (!result.IsSuccess)
+            throw new InvalidOperationException($"{result.Command} 退出码 {result.ExitCode}\n{result.CombinedOutput}");
+    }
+
+    /// <summary>在 WPF 调度线程串行接收写入。提交和推送共享一次占用，终端也走该入口。</summary>
+    /// <param name="repository">此次操作始终绑定的仓库。</param>
+    /// <param name="operation">一个或连续多个 Git 操作。</param>
+    /// <param name="successMessage">所有步骤均成功的提示。</param>
+    /// <returns>命令及回读状态完成的任务。</returns>
+    private async Task RunExclusiveAsync(RepositorySummary repository, Func<Task> operation, string successMessage)
+    {
+        // 1. 所有调用来自 UI 线程，在第一次 await 前完成检查和占用。
+        if (IsBusy || SelectedRepository?.Path != repository.Path)
+        {
+            ShowError("操作未执行", "正在处理其他操作或仓库已切换，请稍后重新确认。");
+            return;
+        }
+        BeginBusy($"正在操作 {repository.Name}……");
+        string? error = null;
         try
         {
-            var result = await _gitService.RunAsync(repository.Path, arguments);
-            AppendTerminal(result);
-            if (!result.IsSuccess)
+            // 2. 命令失败可能已经改变索引或留下合并冲突，保留原始诊断。
+            try
             {
-                ShowError("Git 操作失败", result.CombinedOutput.Length == 0 ? $"退出码 {result.ExitCode}" : result.CombinedOutput);
-                return false;
+                await operation();
             }
-            StatusMessage = successMessage;
-            await LoadSelectedRepositoryAsync();
-            return true;
+            catch (Exception exception)
+            {
+                error = exception.Message;
+            }
+
+            // 3. 无论成功、失败或超时均刷新原仓库，不能覆盖已切换的详情。
+            try
+            {
+                if (SelectedRepository?.Path == repository.Path)
+                {
+                    await LoadSelectedRepositoryAsync(propagateError: true);
+                }
+                else
+                {
+                    var summary = await _gitService.GetSummaryAsync(repository.Path);
+                    var existing = Repositories.FirstOrDefault(item => item.Path == repository.Path);
+                    if (existing is not null && SelectedRepository?.Path != repository.Path)
+                        Repositories[Repositories.IndexOf(existing)] = summary with { IsFavorite = existing.IsFavorite };
+                }
+            }
+            catch (Exception exception)
+            {
+                error = $"{error}\n刷新仓库失败：{exception.Message}".Trim();
+            }
         }
         finally
         {
             EndBusy();
         }
+        // 4. 刷新状态不能遮住原始命令错误。
+        if (error is not null)
+            ShowError($"Git 操作失败 · {repository.Name}", error);
+        else if (SelectedRepository?.Path == repository.Path)
+            StatusMessage = successMessage;
     }
 
     /// <summary>
@@ -2951,6 +2946,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             builder.Append("[退出码 ").Append(result.ExitCode).AppendLine("]");
         }
         TerminalOutput.AppendText(builder.ToString());
+        if (TerminalOutput.Text.Length > TerminalCharacterLimit)
+        {
+            const string marker = "… 前部输出过长，已省略 …\n";
+            var text = TerminalOutput.Text;
+            var offset = text.Length - TerminalCharacterLimit + marker.Length;
+            if (char.IsLowSurrogate(text[offset])) offset++;
+            TerminalOutput.Text = marker + text[offset..];
+        }
         TerminalOutput.ScrollToEnd();
     }
 

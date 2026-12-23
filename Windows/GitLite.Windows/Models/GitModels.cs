@@ -12,19 +12,26 @@ public sealed record RepositorySummary(
     string Path,
     string Branch,
     string? Upstream,
+    string? PushRemote,
+    string? PushTrackingRef,
     IReadOnlyList<string> RemoteNames,
     int ChangeCount,
-    int Ahead,
-    int Behind,
+    int? Ahead,
+    int? Behind,
     bool IsDetached,
     bool HasCommits,
+    string? HeadId,
+    string? SyncError,
     bool IsFavorite = true)
 {
-    public string SyncLabel => Ahead == 0 && Behind == 0
+    public bool HasIncoming => Behind > 0;
+    public bool HasOutgoing => Ahead > 0;
+    public bool HasSyncError => SyncError is not null;
+    public string SyncLabel => SyncError ?? (Ahead == 0 && Behind == 0
         ? Upstream is null ? "无上游" : "已同步"
         : Ahead > 0 && Behind > 0
             ? $"领先 {Ahead} · 落后 {Behind}"
-            : Ahead > 0 ? $"领先 {Ahead}" : $"落后 {Behind}";
+            : Ahead > 0 ? $"领先 {Ahead}" : $"落后 {Behind}");
 
     public string GroupName => IsFavorite ? "收藏项目" : "未收藏项目";
 }
@@ -38,6 +45,10 @@ public sealed record WorkingTreeChange(
     char WorkTreeStatus,
     string? OriginalPath)
 {
+    /// <summary>索引重命名同时处理两个路径，复制仅处理新文件。</summary>
+    public string[] StagedPaths => IndexStatus == 'R' && OriginalPath is not null && OriginalPath != Path
+        ? [Path, OriginalPath] : [Path];
+
     public bool HasStagedChanges => IndexStatus is not ' ' and not '?' and not '!';
     public bool HasUnstagedChanges => WorkTreeStatus is not ' ' and not '!';
     public bool IsUntracked => IndexStatus == '?' && WorkTreeStatus == '?';
@@ -64,6 +75,27 @@ public sealed record WorkingTreeChange(
 
     public string FileName => System.IO.Path.GetFileName(Path);
     public string DirectoryName => System.IO.Path.GetDirectoryName(Path)?.Replace('\\', '/') ?? string.Empty;
+}
+
+/// <summary>将用户选择的仓库、文件及区域绑定到同一个撤销确认。</summary>
+public sealed record DiscardPlan(RepositorySummary Repository, WorkingTreeChange Change, ChangeDiffScope Scope)
+{
+    public bool RemovesFile => Change.IsUntracked || Change.IsIgnored ||
+        Scope == ChangeDiffScope.Staged && (!Repository.HasCommits || Change.IndexStatus is 'A' or 'C' or 'R');
+
+    /// <summary>列出将删除、覆盖或恢复的全部路径。无参数。</summary>
+    /// <returns>与实际撤销命令一致的确认文本。</returns>
+    public string Confirmation()
+    {
+        if (Change.IsUntracked || Change.IsIgnored)
+            return $"{Change.Path} 将被永久删除。若为目录，其中的内容也会删除，Git 无法恢复。继续吗？";
+        if (Scope == ChangeDiffScope.Unstaged)
+            return $"将撤销 {Change.Path} 的工作区修改，暂存内容保留。继续吗？";
+        if (!RemovesFile)
+            return $"将把 {Change.Path} 的暂存区和工作区修改都恢复到 HEAD。继续吗？";
+        var restore = Change.StagedPaths.Length == 2 ? $"同时将 {Change.OriginalPath} 恢复到 HEAD。" : "";
+        return $"{Change.Path} 将从暂存区和工作区删除，未提交的编辑会丢失。{restore}如需保留文件，请改用取消暂存。继续吗？";
+    }
 }
 
 /// <summary>
@@ -148,8 +180,8 @@ public sealed record BranchInfo(
     bool IsCurrent,
     bool IsRemote,
     string? Upstream,
-    int Ahead,
-    int Behind,
+    int? Ahead,
+    int? Behind,
     string AuthorEmail,
     bool IsFavorite = false)
 {
@@ -160,7 +192,9 @@ public sealed record BranchInfo(
         ? "远程"
         : Upstream is null
             ? "无上游"
-            : Ahead == 0 && Behind == 0
+            : Ahead is null || Behind is null
+                ? $"无法读取上游 {Upstream} 的跟踪状态"
+                : Ahead == 0 && Behind == 0
                 ? "已同步"
                 : Ahead > 0 && Behind > 0
                     ? $"领先 {Ahead} · 落后 {Behind}"
@@ -271,8 +305,9 @@ public sealed class ReferenceTreeNode : INotifyPropertyChanged
     public bool IsCurrent => Branch?.IsCurrent == true;
     public bool IsRemote => Branch?.IsRemote == true;
     public bool IsFavorite => Branch?.IsFavorite == true;
-    public int Ahead => Branch?.Ahead ?? 0;
-    public int Behind => Branch?.Behind ?? 0;
+    public int? Ahead => Branch?.Ahead;
+    public int? Behind => Branch?.Behind;
+    public bool HasTrackingError => Branch is { IsRemote: false, Upstream: not null, Ahead: null };
     public bool HasIncoming => Behind > 0;
     public bool HasOutgoing => Ahead > 0;
     public bool HasNoUpstream => Branch is { IsRemote: false, Upstream: null, Ahead: 0, Behind: 0 };

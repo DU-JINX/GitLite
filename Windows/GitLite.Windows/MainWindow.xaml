@@ -142,6 +142,9 @@
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" />
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ic:FluentIcon x:Name="TrackingWarning" Icon="Warning" Visibility="Collapsed"
+                                   Foreground="{DynamicResource DangerBrush}" IconSize="Size12"
+                                   ToolTip="{Binding Branch.StatusText}" />
                     <StackPanel x:Name="IncomingStatus"
                                 Orientation="Horizontal"
                                 Visibility="Collapsed"
@@ -209,6 +212,9 @@
                 </DataTrigger>
                 <DataTrigger Binding="{Binding HasOutgoing}" Value="True">
                     <Setter TargetName="OutgoingStatus" Property="Visibility" Value="Visible" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding HasTrackingError}" Value="True">
+                    <Setter TargetName="TrackingWarning" Property="Visibility" Value="Visible" />
                 </DataTrigger>
                 <DataTrigger Binding="{Binding HasNoUpstream}" Value="True">
                     <Setter TargetName="NoUpstreamIcon" Property="Visibility" Value="Visible" />
@@ -656,7 +662,7 @@
                                                         <ic:FluentIcon.Style>
                                                             <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding Behind}" Value="0">
+                                                                    <DataTrigger Binding="{Binding HasIncoming}" Value="False">
                                                                         <Setter Property="Visibility" Value="Collapsed" />
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
@@ -668,7 +674,19 @@
                                                         <ic:FluentIcon.Style>
                                                             <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding Ahead}" Value="0">
+                                                                    <DataTrigger Binding="{Binding HasOutgoing}" Value="False">
+                                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </ic:FluentIcon.Style>
+                                                    </ic:FluentIcon>
+                                                    <ic:FluentIcon Icon="Warning" Foreground="{DynamicResource DangerBrush}"
+                                                                   IconSize="Size12" FontSize="11" Margin="1" ToolTip="{Binding SyncError}">
+                                                        <ic:FluentIcon.Style>
+                                                            <Style TargetType="ic:FluentIcon">
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding HasSyncError}" Value="False">
                                                                         <Setter Property="Visibility" Value="Collapsed" />
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
@@ -676,8 +694,7 @@
                                                         </ic:FluentIcon.Style>
                                                     </ic:FluentIcon>
                                                     <ic:FluentIcon Icon="CircleSmall" IconVariant="Filled"
-                                                                   Foreground="{DynamicResource SuccessBrush}"
-                                                                   IconSize="Size12" FontSize="10" Margin="1" ToolTip="已同步">
+                                                                   IconSize="Size12" FontSize="10" Margin="1" ToolTip="{Binding SyncLabel}">
                                                         <ic:FluentIcon.Style>
                                                             <Style TargetType="ic:FluentIcon">
                                                                 <Style.Triggers>
@@ -692,6 +709,7 @@
                                                                         <Setter Property="Visibility" Value="Visible" />
                                                                     </MultiDataTrigger>
                                                                 </Style.Triggers>
+                                                                <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}" />
                                                                 <Setter Property="Visibility" Value="Collapsed" />
                                                             </Style>
                                                         </ic:FluentIcon.Style>

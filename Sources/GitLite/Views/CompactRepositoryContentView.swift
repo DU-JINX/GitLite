@@ -71,21 +71,21 @@ private struct CompactCommitHistoryScreen: View {
 
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var showsCommitGraph = true
-    @State private var showsCommitHash = false
-    @State private var isPathFilterOpen = false
-    @State private var isRevisionOpen = false
-    @State private var pathDraft = ""
-    @State private var revisionDraft = ""
-    @State private var nameDraft = ""
-    @State private var namePrompt: CommitNamePrompt?
-    @State private var cherryPickCandidate: GitCommit?
-    @State private var revertCandidate: GitCommit?
-    @State private var checkoutCandidate: GitCommit?
+    @ViewState private var showsCommitGraph = true
+    @ViewState private var showsCommitHash = false
+    @ViewState private var isPathFilterOpen = false
+    @ViewState private var isRevisionOpen = false
+    @ViewState private var pathDraft = ""
+    @ViewState private var revisionDraft = ""
+    @ViewState private var nameDraft = ""
+    @ViewState private var namePrompt: CommitNamePrompt?
+    @ViewState private var cherryPickCandidate: GitCommit?
+    @ViewState private var revertCandidate: GitCommit?
+    @ViewState private var checkoutCandidate: GitCommit?
     /// 按提交列表缓存的拓扑布局，仅在过滤后的提交集合变化时重建。
-    @State private var graphLayouts: [String: CommitGraphLayout] = [:]
+    @ViewState private var graphLayouts: [String: CommitGraphLayout] = [:]
     /// 缓存布局中的最大轨道数，用于计算图谱列宽。
-    @State private var maximumLaneCount = 1
+    @ViewState private var maximumLaneCount = 1
 
     private var graphWidth: CGFloat {
         min(88, max(38, CGFloat(maximumLaneCount * 11 + 16)))
@@ -706,35 +706,29 @@ private enum IdeaChangeDirectoryTreeRow: Identifiable {
     }
 }
 
-/// 一次经过用户确认的撤销修改请求，保留文件所在的 Git 区域。
-private struct ChangeDiscardCandidate {
-    let change: WorkingTreeChange
-    let scope: ChangeDiffScope
-}
-
 /// 将 IDEA 变更能力融入 GitLite 统一视觉语言的工作区页面。
 private struct CompactChangesScreen: View {
     let repository: RepositorySummary
 
     @EnvironmentObject private var model: AppViewModel
     @Environment(\.colorScheme) private var colorScheme
-    @State private var groupingModes: Set<IdeaChangeGroupingMode> = [
+    @ViewState private var groupingModes: Set<IdeaChangeGroupingMode> = [
         .directory, .module
     ]
-    @State private var expandedSectionIDs: Set<String> = [
+    @ViewState private var expandedSectionIDs: Set<String> = [
         "conflicts", "staged", "changed", "untracked", "ignored"
     ]
-    @State private var collapsedChangeGroupIDs: Set<String> = []
-    @State private var amendCommit = false
-    @State private var discardCandidate: ChangeDiscardCandidate?
-    @State private var showsAbortOperationConfirmation = false
+    @ViewState private var collapsedChangeGroupIDs: Set<String> = []
+    @ViewState private var amendCommit = false
+    @ViewState private var discardCandidate: ChangeDiscardCandidate?
+    @ViewState private var showsAbortOperationConfirmation = false
     /// 用户分组选择的持久化形式；页签切换会销毁视图，@State 无法保留。
     @AppStorage("changesGroupingModes") private var storedGroupingModesRaw = "directory,module"
     /// 分组选择所属的仓库；切换到新仓库时重新应用默认分组。
     @AppStorage("changesGroupingRepositoryID") private var storedGroupingRepositoryID = ""
     @AppStorage("changesPaneWidth") private var storedChangesPaneWidth = 380.0
     /// 拖动期间实时更新的变更面板宽度，仅在拖动结束时写回持久化存储。
-    @State private var changesPaneWidth = UserDefaults.standard
+    @ViewState private var changesPaneWidth = UserDefaults.standard
         .object(forKey: "changesPaneWidth") as? Double ?? 380.0
 
     private var sections: [IdeaChangeSection] {
@@ -860,13 +854,7 @@ private struct CompactChangesScreen: View {
             }
         }
         .alert(
-            discardCandidate.map { candidate in
-                candidate.change.isIgnored
-                    || candidate.change.isUntracked
-                    || (candidate.scope == .staged && !repository.hasCommits)
-                    ? "永久删除未受版本管理的内容？"
-                    : "撤销文件修改？"
-            } ?? "撤销文件修改？",
+            discardCandidate?.removesFile == true ? "确认删除文件？" : "撤销文件修改？",
             isPresented: Binding(
                 get: { discardCandidate != nil },
                 set: { if !$0 { discardCandidate = nil } }
@@ -877,29 +865,14 @@ private struct CompactChangesScreen: View {
                 discardCandidate = nil
             }
             Button(
-                candidate.change.isIgnored
-                    || candidate.change.isUntracked
-                    || (candidate.scope == .staged && !repository.hasCommits)
-                    ? "永久删除"
-                    : "撤销修改",
+                candidate.removesFile ? "删除文件" : "撤销修改",
                 role: .destructive
             ) {
-                model.discard(candidate.change, scope: candidate.scope)
+                model.discard(candidate)
                 discardCandidate = nil
             }
         } message: { candidate in
-            let change = candidate.change
-            Text(
-                change.isIgnored
-                    ? "忽略项 \(change.path) 将被永久删除；如果它是目录，其中的全部内容也会一并删除。此操作无法由 Git 恢复。"
-                    : change.isUntracked
-                    ? "未跟踪项 \(change.path) 将被永久删除；如果它是目录，其中的全部内容也会一并删除。此操作无法由 Git 恢复。"
-                    : candidate.scope == .staged && !repository.hasCommits
-                    ? "当前仓库还没有 HEAD；\(change.path) 将从暂存区和工作区永久删除。此操作无法由 Git 恢复。"
-                    : candidate.scope == .staged
-                    ? "\(change.path) 的暂存区和工作区修改都将恢复到 HEAD。"
-                    : "\(change.path) 的工作区修改将被撤销。"
-            )
+            Text(candidate.message)
         }
         .alert(
             "中止当前 Git 操作？",
@@ -914,6 +887,8 @@ private struct CompactChangesScreen: View {
         }
         .onAppear(perform: enableDefaultGrouping)
         .onChange(of: repository.id) { _, _ in
+            amendCommit = false
+            discardCandidate = nil
             enableDefaultGrouping()
         }
     }
@@ -982,7 +957,7 @@ private struct CompactChangesScreen: View {
             ) {
                 if let change = model.selectedChange, !change.isConflicted {
                     discardCandidate = ChangeDiscardCandidate(
-                        change: change,
+                        repository: repository, change: change,
                         scope: model.selectedChangeDiffScope
                     )
                 }
@@ -1568,7 +1543,7 @@ private struct CompactChangesScreen: View {
             },
             onDiscard: {
                 discardCandidate = ChangeDiscardCandidate(
-                    change: change,
+                    repository: repository, change: change,
                     scope: section.scope
                 )
             }
@@ -1824,10 +1799,10 @@ private struct CompactCommitDecorationSummary: View {
     let knownRemoteNames: Set<String>
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var showsDetails = false
-    @State private var isHoveringSummary = false
-    @State private var isHoveringDetails = false
-    @State private var hoverTask: Task<Void, Never>?
+    @ViewState private var showsDetails = false
+    @ViewState private var isHoveringSummary = false
+    @ViewState private var isHoveringDetails = false
+    @ViewState private var hoverTask: Task<Void, Never>?
 
     private var groups: [CommitDecorationGroup] {
         var namesByKind: [CommitDecorationKind: [String]] = [:]
@@ -2607,7 +2582,7 @@ private struct CompactDiffViewer: View {
     @Environment(\.colorScheme) private var colorScheme
 
     /// 预先拆分并缓存的 Diff 行，仅在 Diff 内容变化时重建。
-    @State private var lines: [CompactDiffViewerLine] = []
+    @ViewState private var lines: [CompactDiffViewerLine] = []
 
     var body: some View {
         let palette = ThemePalette(scheme: colorScheme)

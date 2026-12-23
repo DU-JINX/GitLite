@@ -11,7 +11,7 @@ namespace GitLite.Windows.Services;
 /// </summary>
 public sealed class GitService
 {
-    private const int MaximumDiffCharacters = 2_000_000;
+    private const int MaximumOutputBytes = 2_000_000;
     private static readonly TimeSpan CommandTimeout = TimeSpan.FromMinutes(2);
 
     /// <summary>
@@ -24,15 +24,18 @@ public sealed class GitService
         string repositoryPath,
         CancellationToken cancellationToken = default)
     {
+        // 1. 区分未创建首个提交、分离 HEAD 和真实读取错误。
         var branchResult = await RunAsync(
             repositoryPath,
             ["symbolic-ref", "--short", "-q", "HEAD"],
             cancellationToken);
+        if (branchResult.ExitCode != 1) EnsureSuccess(branchResult);
         var branch = branchResult.StandardOutput.Trim();
         var hasCommitsResult = await RunAsync(
             repositoryPath,
-            ["rev-parse", "--verify", "HEAD"],
+            ["rev-parse", "--verify", "--quiet", "HEAD"],
             cancellationToken);
+        if (hasCommitsResult.ExitCode != 1) EnsureSuccess(hasCommitsResult);
         var hasCommits = hasCommitsResult.IsSuccess;
         var isDetached = branch.Length == 0 && hasCommits;
         if (branch.Length == 0)
@@ -41,9 +44,11 @@ public sealed class GitService
                 repositoryPath,
                 ["rev-parse", "--short", "HEAD"],
                 cancellationToken);
-            branch = headResult.IsSuccess ? $"detached@{headResult.StandardOutput.Trim()}" : "(无提交)";
+            EnsureSuccess(headResult);
+            branch = $"detached@{headResult.StandardOutput.Trim()}";
         }
 
+        // 2. 读取工作区变更。
         var statusResult = await RunAsync(
             repositoryPath,
             ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -51,49 +56,57 @@ public sealed class GitService
         EnsureSuccess(statusResult);
         var changes = ParseChanges(statusResult.StandardOutput);
 
-        var ahead = 0;
-        var behind = 0;
-        var upstreamNameResult = await RunAsync(
-            repositoryPath,
-            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-            cancellationToken);
-        var upstream = upstreamNameResult.IsSuccess
-            ? upstreamNameResult.StandardOutput.Trim()
-            : null;
-        var upstreamResult = await RunAsync(
-            repositoryPath,
-            ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-            cancellationToken);
-        if (upstreamResult.IsSuccess)
+        // 3. 已配置但不可读的上游要保留诊断，不能显示为已同步。
+        const string format = "%(upstream:short)%09%(push:remotename)%09%(push)";
+        var upstreamResult = await RunAsync(repositoryPath,
+            ["for-each-ref", $"--format={format}", $"refs/heads/{branch}"], cancellationToken);
+        EnsureSuccess(upstreamResult);
+        var tracking = upstreamResult.StandardOutput.TrimEnd('\r', '\n').Split('\t');
+        var upstream = isDetached || tracking[0].Length == 0 ? null : tracking[0];
+        var pushRemote = !isDetached && tracking.Length == 3 && tracking[1].Length > 0 ? tracking[1] : null;
+        var pushTrackingRef = upstream is not null && tracking.Length == 3 && tracking[2].Length > 0 ? tracking[2] : null;
+        int? ahead = 0, behind = 0;
+        string? syncError = null;
+        if (upstream is not null)
         {
-            var values = upstreamResult.StandardOutput
-                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-                .Select(value => int.TryParse(value, out var count) ? count : 0)
-                .ToArray();
-            if (values.Length >= 2)
+            var counts = await RunAsync(repositoryPath,
+                ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], cancellationToken);
+            var fields = counts.StandardOutput.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (counts.IsSuccess && fields.Length == 2 &&
+                int.TryParse(fields[0], out var outgoing) && outgoing >= 0 &&
+                int.TryParse(fields[1], out var incoming) && incoming >= 0)
             {
-                ahead = values[0];
-                behind = values[1];
+                ahead = outgoing;
+                behind = incoming;
+            }
+            else
+            {
+                ahead = behind = null;
+                syncError = $"读取 {upstream} 同步计数失败（退出码 {counts.ExitCode}）{counts.CombinedOutput}";
             }
         }
 
+        // 4. 固定远程与 HEAD，供写操作执行前复查。
         var remoteResult = await RunAsync(repositoryPath, ["remote"], cancellationToken);
-        var remoteNames = remoteResult.IsSuccess
-            ? remoteResult.StandardOutput
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : [];
+        EnsureSuccess(remoteResult);
+        var remoteNames = remoteResult.StandardOutput
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
         return new RepositorySummary(
             System.IO.Path.GetFileName(repositoryPath.TrimEnd(System.IO.Path.DirectorySeparatorChar)),
             repositoryPath,
             branch,
             upstream,
+            pushRemote,
+            pushTrackingRef,
             remoteNames,
             changes.Count,
             ahead,
             behind,
             isDetached,
-            hasCommits);
+            hasCommits,
+            hasCommits ? hasCommitsResult.StandardOutput.Trim() : null,
+            syncError);
     }
 
     /// <summary>
@@ -262,6 +275,7 @@ public sealed class GitService
         if (!string.IsNullOrWhiteSpace(pathFilter))
         {
             arguments.Add("--");
+            arguments.Insert(0, "--literal-pathspecs");
             arguments.Add(pathFilter.Trim());
         }
         var result = await RunAsync(
@@ -300,14 +314,18 @@ public sealed class GitService
     /// 解析 Git 上游跟踪文本中的领先和落后数量。
     /// </summary>
     /// <param name="trackText">例如 [ahead 2, behind 1] 的 Git 文本。</param>
-    /// <returns>领先和落后提交数。</returns>
-    private static (int Ahead, int Behind) ParseTrackCounts(string trackText)
+    /// <returns>空字符串代表没有差异，上游缺失或格式异常则返回空计数。</returns>
+    private static (int? Ahead, int? Behind) ParseTrackCounts(string trackText)
     {
-        var aheadMatch = Regex.Match(trackText, @"ahead\s+(\d+)", RegexOptions.IgnoreCase);
-        var behindMatch = Regex.Match(trackText, @"behind\s+(\d+)", RegexOptions.IgnoreCase);
-        return (
-            aheadMatch.Success ? int.Parse(aheadMatch.Groups[1].Value) : 0,
-            behindMatch.Success ? int.Parse(behindMatch.Groups[1].Value) : 0);
+        if (trackText.Length == 0) return (0, 0);
+        var match = Regex.Match(trackText, @"^\[(?:ahead (\d+)(?:, behind (\d+))?|behind (\d+))\]$");
+        if (!match.Success) return (null, null);
+        var ahead = match.Groups[1];
+        var behind = match.Groups[2].Success ? match.Groups[2] : match.Groups[3];
+        int outgoing = 0, incoming = 0;
+        if (ahead.Success && !int.TryParse(ahead.Value, out outgoing) ||
+            behind.Success && !int.TryParse(behind.Value, out incoming)) return (null, null);
+        return (outgoing, incoming);
     }
 
     /// <summary>
@@ -392,6 +410,85 @@ public sealed class GitService
         return layouts;
     }
 
+    /// <summary>为界面选中的文件生成精确的暂存或取消暂存命令。</summary>
+    /// <param name="changes">同一状态分组的已确认文件。</param>
+    /// <param name="scope">已暂存组表示取消暂存，其余表示加入暂存区。</param>
+    /// <param name="hasCommits">当前仓库是否已创建 HEAD。</param>
+    /// <returns>包含原样路径的 Git 参数。</returns>
+    public static string[] StageArguments(WorkingTreeChange[] changes, ChangeDiffScope scope, bool hasCommits)
+    {
+        if (changes.Length == 0) throw new ArgumentException("请选择要处理的文件。", nameof(changes));
+        if (scope == ChangeDiffScope.Staged)
+        {
+            var paths = changes.SelectMany(change => change.StagedPaths).Distinct(StringComparer.Ordinal);
+            return hasCommits
+                ? ["--literal-pathspecs", "restore", "--staged", "--", .. paths]
+                : ["--literal-pathspecs", "reset", "--", .. paths];
+        }
+        var files = changes.Select(change => change.Path).Distinct(StringComparer.Ordinal);
+        return changes.All(change => change.IsIgnored)
+            ? ["--literal-pathspecs", "add", "-f", "--", .. files]
+            : ["--literal-pathspecs", "add", "--", .. files];
+    }
+
+    /// <summary>核对操作绑定的仓库、分支、远程和提交。</summary>
+    /// <param name="expected">界面确认的仓库快照。</param>
+    /// <param name="afterCommit">本次提交成功后允许 HEAD 更新。</param>
+    /// <returns>复查后的真实摘要，目标变化时终止操作。</returns>
+    public async Task<RepositorySummary> VerifyTargetAsync(RepositorySummary expected, bool afterCommit = false)
+    {
+        var current = await GetSummaryAsync(expected.Path);
+        if (current.Branch != expected.Branch || current.IsDetached != expected.IsDetached ||
+            current.Upstream != expected.Upstream || !current.RemoteNames.SequenceEqual(expected.RemoteNames) ||
+            current.PushRemote != expected.PushRemote || current.PushTrackingRef != expected.PushTrackingRef ||
+            (afterCommit ? current.HeadId is null : current.HeadId != expected.HeadId))
+        {
+            throw new InvalidOperationException("当前分支、提交或上游已变化，请刷新并重新确认目标。");
+        }
+        return current;
+    }
+
+    /// <summary>执行前重新读取撤销目标，不允许覆盖删除或重命名后重新创建的文件。</summary>
+    /// <param name="plan">用户已确认的原始撤销计划。</param>
+    /// <returns>仅作用于确认范围的 Git 参数，目标有变化时抛出异常。</returns>
+    public async Task<string[]> DiscardArgumentsAsync(DiscardPlan plan)
+    {
+        // 1. 校验当前真实状态，禁止自动解决冲突。
+        var current = await VerifyTargetAsync(plan.Repository);
+        var change = plan.Change;
+        var changes = await GetChangesAsync(current.Path, includeIgnored: change.IsIgnored);
+        if (change.IsConflicted || !changes.Contains(change))
+            throw new InvalidOperationException("文件状态已变化或存在冲突，请重新确认撤销。");
+
+        // 2. 区分未跟踪、忽略和已跟踪工作区变更。
+        if (plan.Scope == ChangeDiffScope.Unstaged)
+        {
+            if (change.IsIgnored || change.IsUntracked)
+                return ["--literal-pathspecs", "clean", change.IsIgnored ? "-fdX" : "-fd", "--", change.Path];
+            if (!change.HasUnstagedChanges) throw new InvalidOperationException("该文件没有工作区修改。");
+            return ["--literal-pathspecs", "restore", "--worktree", "--", change.Path];
+        }
+        if (!change.HasStagedChanges) throw new InvalidOperationException("该文件没有暂存修改。");
+
+        // 3. 只将明确的文件不存在视为可恢复，其他文件系统错误直接报告。
+        var restoredPath = change.IndexStatus == 'D' ? change.Path : change.StagedPaths.ElementAtOrDefault(1);
+        if (restoredPath is not null)
+        {
+            try
+            {
+                _ = File.GetAttributes(Path.Combine(current.Path, restoredPath));
+                throw new InvalidOperationException($"{restoredPath} 已有内容。请先移走文件或取消暂存。");
+            }
+            catch (FileNotFoundException) { /* 原文件不存在，可以恢复。 */ }
+            catch (DirectoryNotFoundException) { /* 原目录不存在，可以恢复。 */ }
+        }
+
+        // 4. 索引重命名须同时恢复原路径，复制则不修改源路径。
+        return current.HasCommits
+            ? ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", .. change.StagedPaths]
+            : ["--literal-pathspecs", "rm", "-f", "--", change.Path];
+    }
+
     /// <summary>
     /// 读取指定变更的 Diff。
     /// </summary>
@@ -399,41 +496,37 @@ public sealed class GitService
     /// <param name="change">需要查看的文件变更。</param>
     /// <param name="scope">读取暂存区还是工作区差异。</param>
     /// <param name="cancellationToken">用于中止读取的取消令牌。</param>
-    /// <returns>最多约两百万字符的 Diff 文本。</returns>
+    /// <returns>最多两百万字节的 Diff 内容及必要的截断提示。</returns>
     public async Task<string> GetDiffAsync(
         string repositoryPath,
         WorkingTreeChange change,
         ChangeDiffScope scope = ChangeDiffScope.Unstaged,
         CancellationToken cancellationToken = default)
     {
+        if (change.IsIgnored)
+        {
+            return "忽略文件不进入普通 Git Diff。";
+        }
+        var arguments = new List<string> { "--literal-pathspecs", "diff", "--no-ext-diff", "--no-color" };
         if (change.IsUntracked)
         {
-            var repositoryRoot = System.IO.Path.GetFullPath(repositoryPath)
-                .TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
-            var filePath = System.IO.Path.GetFullPath(System.IO.Path.Combine(repositoryRoot, change.Path));
-            if (!filePath.StartsWith(repositoryRoot, StringComparison.OrdinalIgnoreCase) || !File.Exists(filePath))
-            {
-                return "无法读取未跟踪文件。";
-            }
-            var fileInfo = new FileInfo(filePath);
-            if (fileInfo.Length > MaximumDiffCharacters)
-            {
-                return $"未跟踪文件大小为 {fileInfo.Length:N0} 字节，已超过预览上限。";
-            }
-            var content = await File.ReadAllTextAsync(filePath, cancellationToken);
-            return $"--- /dev/null{Environment.NewLine}+++ b/{change.Path}{Environment.NewLine}{content}";
+            arguments.AddRange(["--no-index", "--", "/dev/null", change.Path]);
         }
-
-        var arguments = new List<string> { "diff", "--no-ext-diff", "--no-color" };
-        if (scope == ChangeDiffScope.Staged)
+        else if (scope == ChangeDiffScope.Staged)
         {
-            arguments.Add("--cached");
+            arguments.AddRange(["--cached", "--", .. change.StagedPaths]);
         }
-        arguments.Add("--");
-        arguments.Add(change.Path);
-        var result = await RunAsync(repositoryPath, arguments, cancellationToken);
-        EnsureSuccess(result);
-        return Truncate(result.StandardOutput, MaximumDiffCharacters);
+        else
+        {
+            arguments.AddRange(["--", change.Path]);
+        }
+        var result = await RunAsync(repositoryPath, arguments, cancellationToken, limitOutput: true);
+        // --no-index 用退出码 1 表示有差异。
+        if (!change.IsUntracked || result.ExitCode != 1)
+        {
+            EnsureSuccess(result);
+        }
+        return result.StandardOutput;
     }
 
     /// <summary>
@@ -442,12 +535,16 @@ public sealed class GitService
     /// <param name="repositoryPath">Git 仓库根目录。</param>
     /// <param name="arguments">不包含 git 可执行文件名的参数列表。</param>
     /// <param name="cancellationToken">用于中止命令的取消令牌。</param>
+    /// <param name="limitOutput">显示型输出分块排空并截断，结构化数据必须完整读取。</param>
     /// <returns>命令、标准输出、错误输出和退出码。</returns>
     public async Task<GitResult> RunAsync(
         string repositoryPath,
         IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool limitOutput = false)
     {
+        // 1. 配置独立超时和调用方取消。
+        cancellationToken.ThrowIfCancellationRequested();
         using var timeoutSource = new CancellationTokenSource(CommandTimeout);
         using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -465,6 +562,7 @@ public sealed class GitService
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+        // 2. 保留仓库边界及非交互环境。
         startInfo.ArgumentList.Add("-C");
         startInfo.ArgumentList.Add(repositoryPath);
         foreach (var argument in arguments)
@@ -497,8 +595,11 @@ public sealed class GitService
             process.StartInfo = startInfo;
             process.Start();
             process.StandardInput.Close();
-            var standardOutputTask = process.StandardOutput.ReadToEndAsync(linkedSource.Token);
-            var standardErrorTask = process.StandardError.ReadToEndAsync(linkedSource.Token);
+            // 3. 同时消费两个管道，超限后仍持续读取，避免子进程阻塞。
+            var standardOutputTask = limitOutput
+                ? ReadLimitedAsync(process.StandardOutput.BaseStream, linkedSource.Token)
+                : process.StandardOutput.ReadToEndAsync(linkedSource.Token);
+            var standardErrorTask = ReadLimitedAsync(process.StandardError.BaseStream, linkedSource.Token);
             await process.WaitForExitAsync(linkedSource.Token);
             return new GitResult(
                 command,
@@ -508,7 +609,9 @@ public sealed class GitService
         }
         catch (OperationCanceledException)
         {
+            // 4. 回收子进程，并区分上层取消和命令超时。
             TryKill(process);
+            cancellationToken.ThrowIfCancellationRequested();
             var reason = timeoutSource.IsCancellationRequested ? "命令执行超时。" : "命令已取消。";
             return new GitResult(command, string.Empty, reason, -1);
         }
@@ -589,16 +692,29 @@ public sealed class GitService
     }
 
     /// <summary>
-    /// 截断过长文本并附加明确说明。
+    /// 分块排空管道，仅保留输出开头的有限字节，截断时丢弃末尾不完整字符。
     /// </summary>
-    /// <param name="value">原始文本。</param>
-    /// <param name="maximumCharacters">最多保留的字符数。</param>
-    /// <returns>原始文本或截断后的文本。</returns>
-    private static string Truncate(string value, int maximumCharacters)
+    /// <param name="stream">子进程输出管道。</param>
+    /// <param name="token">超时或主动取消令牌。</param>
+    /// <returns>UTF-8 文本，超过上限时显式标注。</returns>
+    private static async Task<string> ReadLimitedAsync(Stream stream, CancellationToken token)
     {
-        return value.Length <= maximumCharacters
-            ? value
-            : value[..maximumCharacters] + $"{Environment.NewLine}{Environment.NewLine}……Diff 已在 {maximumCharacters:N0} 字符处截断。";
+        using var retained = new MemoryStream();
+        var buffer = new byte[16_384];
+        var truncated = false;
+        int read;
+        while ((read = await stream.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+        {
+            var keep = Math.Min(read, MaximumOutputBytes - (int)retained.Length);
+            retained.Write(buffer, 0, keep);
+            truncated |= keep < read;
+        }
+        var length = (int)retained.Length;
+        if (!truncated) return Encoding.UTF8.GetString(retained.GetBuffer(), 0, length);
+        var decoder = Encoding.UTF8.GetDecoder();
+        var text = new char[Encoding.UTF8.GetMaxCharCount(length)];
+        var count = decoder.GetChars(retained.GetBuffer(), 0, length, text, 0, flush: false);
+        return new string(text, 0, count) + $"{Environment.NewLine}……输出已在 {MaximumOutputBytes:N0} 字节处截断。";
     }
 
     /// <summary>

@@ -23,6 +23,12 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var isLoadingDetails = false
     @Published private(set) var isLoadingLog = false
+    @Published private(set) var isFavoriteReportPresented = false
+    @Published private(set) var isLoadingFavoriteReport = false
+    @Published private(set) var favoriteReport: FavoriteRepositoriesReport?
+    @Published private(set) var favoriteReportErrorMessage: String?
+    @Published private(set) var favoriteReportSelectedAuthorID: String?
+    @Published private(set) var favoriteReportRange: FavoriteReportRange = .thirtyDays
     @Published private(set) var isRunningCommand = false
     @Published private(set) var showIgnoredChanges = false
     @Published private(set) var terminalEntries: [GitTerminalEntry] = []
@@ -135,6 +141,7 @@ final class AppViewModel: ObservableObject {
     private var detailsTask: Task<Void, Never>?
     private var diffTask: Task<Void, Never>?
     private var commandTask: Task<Void, Never>?
+    private var favoriteReportTask: Task<Void, Never>?
     private var externalRefreshTask: Task<Void, Never>?
     private var repositoryWatcher: RepositoryFileWatcher?
     private var ignoreRepositoryEventsUntil = Date.distantPast
@@ -144,6 +151,7 @@ final class AppViewModel: ObservableObject {
     private var logLoadGeneration = 0
     private var detailsLoadGeneration = 0
     private var workspaceLoadGeneration = 0
+    private var favoriteReportGeneration = 0
     /// 应用是否已进入退出清理阶段；置位后不再启动扫描或文件监听。
     private var isTerminated = false
     private var errorNoticeDismissalTask: Task<Void, Never>?
@@ -223,6 +231,14 @@ final class AppViewModel: ObservableObject {
 
     var selectedRepository: RepositorySummary? {
         repositories.first { $0.id == selectedRepositoryID }
+    }
+
+    /// 当前同步入口的不可用原因；执行前还会在服务层校验实时仓库状态。
+    var synchronizationBlockReason: String? {
+        guard let repository = selectedRepository else { return "请先选择仓库。" }
+        guard !isRunningCommand else { return "已有 Git 命令正在执行，请稍候。" }
+        guard !isLoadingDetails, !isScanning, details != nil else { return "请等仓库状态加载完成后再同步。" }
+        return GitSyncPolicy.blockingReason(for: repository)
     }
 
     var selectedChange: WorkingTreeChange? {
@@ -444,6 +460,10 @@ final class AppViewModel: ObservableObject {
 
         // 2. 切换到扫描状态并清理旧提示。
         isScanning = true
+        hideFavoriteReport()
+        detailsTask?.cancel()
+        externalRefreshTask?.cancel()
+        refreshGeneration &+= 1
         defer {
             // 只有仍是最新一次加载时才结束扫描状态，避免被新加载抢先复位。
             if generation == workspaceLoadGeneration {
@@ -469,13 +489,15 @@ final class AppViewModel: ObservableObject {
                 return
             }
             let foundRepositories = scanResult.repositories
+            let previouslyVisibleIDs = Set(repositories.map(\.id))
             repositories = foundRepositories
             let previousWorkspacePath = defaults.string(forKey: Keys.workspacePath)
             defaults.set(path, forKey: Keys.workspacePath)
             // 只有重扫同一工作区且扫描完整成功时才修剪收藏与关键字：
             // 切换工作区或部分目录读取失败时，缺席仓库并不代表已被删除。
             if previousWorkspacePath == path, scanResult.warnings.isEmpty {
-                pruneRepositoryMetadata(existingIDs: Set(foundRepositories.map(\.id)))
+                let missing = previouslyVisibleIDs.subtracting(foundRepositories.map(\.id))
+                pruneRepositoryMetadata(removedIDs: missing)
             }
 
             // 4. 优先恢复上次仓库，否则选择第一个仓库。
@@ -524,10 +546,11 @@ final class AppViewModel: ObservableObject {
 
     /// 清理已不存在仓库的收藏与关键字，避免持久化数据无限增长。
     ///
-    /// - Parameter existingIDs: 本次扫描得到的全部仓库标识。
+    /// - Parameter removedIDs: 同一工作区上次可见、本次完整重扫后消失的仓库。
     /// - Returns: 无返回值；有变化时同步写回用户默认值。
-    private func pruneRepositoryMetadata(existingIDs: Set<String>) {
-        let staleFavorites = favoriteRepositoryIDs.subtracting(existingIDs)
+    private func pruneRepositoryMetadata(removedIDs: Set<String>) {
+        guard !removedIDs.isEmpty else { return }
+        let staleFavorites = favoriteRepositoryIDs.intersection(removedIDs)
         if !staleFavorites.isEmpty {
             favoriteRepositoryIDs.subtract(staleFavorites)
             defaults.set(
@@ -535,7 +558,7 @@ final class AppViewModel: ObservableObject {
                 forKey: Keys.favoriteRepositoryIDs
             )
         }
-        let staleKeywordIDs = repositoryKeywords.keys.filter { !existingIDs.contains($0) }
+        let staleKeywordIDs = repositoryKeywords.keys.filter(removedIDs.contains)
         if !staleKeywordIDs.isEmpty {
             for repositoryID in staleKeywordIDs {
                 repositoryKeywords.removeValue(forKey: repositoryID)
@@ -544,7 +567,7 @@ final class AppViewModel: ObservableObject {
         }
         // 分支收藏键格式为 “仓库标识|分支标识”，同样清理已消失仓库的条目。
         let staleBranchKeys = favoriteBranchIDs.filter { key in
-            !existingIDs.contains { key.hasPrefix($0 + "|") }
+            removedIDs.contains { key.hasPrefix($0 + "|") }
         }
         if !staleBranchKeys.isEmpty {
             favoriteBranchIDs.subtract(staleBranchKeys)
@@ -572,10 +595,18 @@ final class AppViewModel: ObservableObject {
     /// - Parameter repository: 用户点击的仓库概要。
     /// - Returns: 无返回值。
     func selectRepository(_ repository: RepositorySummary) {
+        if isFavoriteReportPresented {
+            hideFavoriteReport()
+        }
         guard repository.id != selectedRepositoryID || details == nil else {
             return
         }
         resetLogFilters()
+        externalRefreshTask?.cancel()
+        refreshGeneration &+= 1
+        details = nil
+        selectedChangeID = nil
+        selectedDiff = ""
         selectedRepositoryID = repository.id
         defaults.set(repository.id, forKey: Keys.selectedRepositoryPath)
         startWatching(repository: repository)
@@ -604,6 +635,383 @@ final class AppViewModel: ObservableObject {
             favoriteRepositoryIDs.insert(repository.id)
         }
         defaults.set(Array(favoriteRepositoryIDs).sorted(), forKey: Keys.favoriteRepositoryIDs)
+        if isFavoriteReportPresented {
+            refreshFavoriteReport()
+        }
+    }
+
+    /// 切换收藏项目报表与普通仓库工作区。
+    ///
+    /// - Returns: 无返回值；打开时立即读取全部收藏仓库的真实提交。
+    func toggleFavoriteReport() {
+        if isFavoriteReportPresented {
+            hideFavoriteReport()
+        } else {
+            showFavoriteReport()
+        }
+    }
+
+    /// 打开收藏项目报表并开始加载当前时间范围。
+    ///
+    /// - Returns: 无返回值。
+    func showFavoriteReport() {
+        guard !isFavoriteReportPresented else {
+            return
+        }
+        isFavoriteReportPresented = true
+        refreshFavoriteReport()
+    }
+
+    /// 关闭收藏项目报表并停止尚未完成的统计任务。
+    ///
+    /// - Returns: 无返回值；已加载的报表保留供下次快速显示。
+    func hideFavoriteReport() {
+        isFavoriteReportPresented = false
+        favoriteReportTask?.cancel()
+        favoriteReportTask = nil
+        isLoadingFavoriteReport = false
+    }
+
+    /// 修改收藏项目报表的统计天数并重新加载。
+    ///
+    /// - Parameter range: 需要显示的真实历史时间范围。
+    /// - Returns: 无返回值。
+    func setFavoriteReportRange(_ range: FavoriteReportRange) {
+        guard favoriteReportRange != range else {
+            return
+        }
+        favoriteReportRange = range
+        refreshFavoriteReport()
+    }
+
+    /// 选择收藏项目报表中的提交人。
+    ///
+    /// - Parameter authorID: 按规范姓名生成的提交人标识。
+    /// - Returns: 无返回值；标识不存在时保持当前选择。
+    func selectFavoriteReportAuthor(_ authorID: String) {
+        guard favoriteReport?.authors.contains(where: { $0.id == authorID }) == true else {
+            return
+        }
+        favoriteReportSelectedAuthorID = authorID
+    }
+
+    /// 重新读取全部收藏仓库并生成按提交人聚合的时间报表。
+    ///
+    /// - Returns: 无返回值；任一仓库读取失败时显示真实错误，不返回部分假数据。
+    func refreshFavoriteReport() {
+        favoriteReportTask?.cancel()
+        favoriteReportGeneration &+= 1
+        let generation = favoriteReportGeneration
+        let favoriteRepositories = repositories.filter {
+            favoriteRepositoryIDs.contains($0.id)
+        }
+        let range = favoriteReportRange
+        let calendar = Calendar.current
+        let rangeEnd = Date()
+        let currentBusinessDate = Self.favoriteReportBusinessDate(
+            for: rangeEnd,
+            calendar: calendar
+        )
+        guard let rangeStart = calendar.date(
+            byAdding: .day,
+            value: -(range.rawValue - 1),
+            to: currentBusinessDate
+        ).flatMap({ calendar.date(bySettingHour: 4, minute: 0, second: 0, of: $0) }) else {
+            favoriteReportErrorMessage = "无法计算收藏项目报表的起始日期。"
+            errorMessage = favoriteReportErrorMessage
+            return
+        }
+
+        favoriteReportErrorMessage = nil
+        favoriteReport = nil
+        isLoadingFavoriteReport = true
+        favoriteReportTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                if generation == self.favoriteReportGeneration {
+                    self.isLoadingFavoriteReport = false
+                }
+            }
+            do {
+                // 1. 各收藏仓库只执行只读 git log，可安全并发以缩短等待时间。
+                let commits = try await withThrowingTaskGroup(
+                    of: [FavoriteReportCommitRecord].self
+                ) { group in
+                    var allCommits: [FavoriteReportCommitRecord] = []
+                    // 作者时间需要遍历历史，限制并发，避免同时读取大量完整 Git 日志。
+                    for (index, repository) in favoriteRepositories.enumerated() {
+                        try Task.checkCancellation()
+                        if index >= 3, let finished = try await group.next() {
+                            allCommits.append(contentsOf: finished)
+                        }
+                        group.addTask { [gitService = self.gitService] in
+                            try await gitService.readFavoriteReportCommits(
+                                repository: repository,
+                                rangeStart: rangeStart,
+                                rangeEnd: rangeEnd
+                            )
+                        }
+                    }
+                    for try await repositoryCommits in group {
+                        allCommits.append(contentsOf: repositoryCommits)
+                    }
+                    return allCommits
+                }
+                try Task.checkCancellation()
+                guard generation == self.favoriteReportGeneration else {
+                    return
+                }
+
+                // 2. 所有仓库成功后才发布聚合结果，避免失败时显示不完整统计。
+                let report = Self.makeFavoriteRepositoriesReport(
+                    repositoryCount: favoriteRepositories.count,
+                    rangeStart: rangeStart,
+                    rangeEnd: rangeEnd,
+                    commits: commits
+                )
+                self.favoriteReport = report
+
+                // 3. 尽量保留用户选择；首次进入优先匹配当前 Git 邮箱别名。
+                let existingSelection = self.favoriteReportSelectedAuthorID
+                let currentEmail = self.details?.authorEmail?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if let existingSelection,
+                   report.authors.contains(where: { $0.id == existingSelection }) {
+                    self.favoriteReportSelectedAuthorID = existingSelection
+                } else if let currentEmail,
+                          let currentAuthor = report.authors.first(where: {
+                              $0.authorIDs.contains(currentEmail)
+                          }) {
+                    self.favoriteReportSelectedAuthorID = currentAuthor.id
+                } else {
+                    self.favoriteReportSelectedAuthorID = report.authors.first?.id
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == self.favoriteReportGeneration else {
+                    return
+                }
+                self.favoriteReportErrorMessage = error.localizedDescription
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// 生成当前提交人的逐日最晚提交点。
+    ///
+    /// - Parameter authorID: 按规范姓名归并的提交人标识；为空时使用当前选择。
+    /// - Returns: 按 04:00 切日并按日期排序的真实曲线点。
+    func favoriteReportDailyLatest(
+        for authorID: String? = nil
+    ) -> [FavoriteReportDailyLatest] {
+        guard let report = favoriteReport,
+              let selectedAuthorID = authorID ?? favoriteReportSelectedAuthorID,
+              let selectedAuthor = report.authors.first(where: {
+                  $0.id == selectedAuthorID
+              }) else {
+            return []
+        }
+        let calendar = Calendar.current
+        var grouped: [Date: (latest: FavoriteReportCommitRecord, count: Int)] = [:]
+
+        // 1. 00:00 至 03:59 归入前一个工作日，形成连续的 04:00—次日 04:00 轴。
+        for commit in report.commits
+        where Self.favoriteReportIdentityID(for: commit.authorName) == selectedAuthor.id {
+            let businessDate = Self.favoriteReportBusinessDate(
+                for: commit.authoredAt,
+                calendar: calendar
+            )
+            if let existing = grouped[businessDate] {
+                let latest = existing.latest.authoredAt >= commit.authoredAt
+                    ? existing.latest
+                    : commit
+                grouped[businessDate] = (
+                    latest: latest,
+                    count: existing.count + 1
+                )
+            } else {
+                grouped[businessDate] = (commit, 1)
+            }
+        }
+
+        // 2. 缺少提交的日期会开启新线段，图表不会跨空白日错误连线。
+        let dates = grouped.keys.sorted()
+        var segmentID = 0
+        var previousDate: Date?
+        return dates.compactMap { businessDate in
+            guard let value = grouped[businessDate] else {
+                return nil
+            }
+            if let previousDate,
+               calendar.dateComponents(
+                    [.day],
+                    from: previousDate,
+                    to: businessDate
+               ).day != 1 {
+                segmentID += 1
+            }
+            previousDate = businessDate
+            return FavoriteReportDailyLatest(
+                id: businessDate,
+                businessDate: businessDate,
+                latestCommit: value.latest,
+                commitCount: value.count,
+                chartHour: Self.favoriteReportChartHour(
+                    for: value.latest.authoredAt,
+                    calendar: calendar
+                ),
+                segmentID: segmentID
+            )
+        }
+    }
+
+    /// 把全部收藏仓库提交归并为报表作者与原始记录。
+    ///
+    /// - Parameters:
+    ///   - repositoryCount: 本次成功读取的收藏仓库数量。
+    ///   - rangeStart: 报表的 04:00 切日起点。
+    ///   - rangeEnd: 报表读取截止时间。
+    ///   - commits: 全部仓库的规范化提交记录。
+    /// - Returns: 可供人员筛选和逐日聚合的完整报表。
+    private static func makeFavoriteRepositoriesReport(
+        repositoryCount: Int,
+        rangeStart: Date,
+        rangeEnd: Date,
+        commits: [FavoriteReportCommitRecord]
+    ) -> FavoriteRepositoriesReport {
+        struct AuthorAccumulator {
+            var name: String
+            var email: String
+            var authorIDs: Set<String>
+            var repositoryIDs: Set<String>
+            var commitCount: Int
+            var latestAuthoredAt: Date
+        }
+        var accumulators: [String: AuthorAccumulator] = [:]
+
+        // 1. 规范姓名作为跨仓库身份键，同名提交人的邮箱全部保留为身份别名。
+        for commit in commits {
+            let identityID = Self.favoriteReportIdentityID(
+                for: commit.authorName
+            )
+            if var accumulator = accumulators[identityID] {
+                accumulator.authorIDs.insert(commit.authorID)
+                accumulator.repositoryIDs.insert(commit.repositoryID)
+                accumulator.commitCount += 1
+                if commit.authoredAt > accumulator.latestAuthoredAt {
+                    accumulator.name = commit.authorName
+                    accumulator.email = commit.authorEmail
+                    accumulator.latestAuthoredAt = commit.authoredAt
+                }
+                accumulators[identityID] = accumulator
+            } else {
+                accumulators[identityID] = AuthorAccumulator(
+                    name: commit.authorName,
+                    email: commit.authorEmail,
+                    authorIDs: [commit.authorID],
+                    repositoryIDs: [commit.repositoryID],
+                    commitCount: 1,
+                    latestAuthoredAt: commit.authoredAt
+                )
+            }
+        }
+
+        // 2. 最近仍活跃的人排在前面；时间相同时按提交量与姓名稳定排序。
+        let authors = accumulators.map { authorID, accumulator in
+            FavoriteReportAuthorSummary(
+                id: authorID,
+                name: accumulator.name,
+                email: accumulator.email,
+                authorIDs: accumulator.authorIDs,
+                repositoryCount: accumulator.repositoryIDs.count,
+                commitCount: accumulator.commitCount,
+                latestAuthoredAt: accumulator.latestAuthoredAt
+            )
+        }.sorted { lhs, rhs in
+            if lhs.latestAuthoredAt != rhs.latestAuthoredAt {
+                return lhs.latestAuthoredAt > rhs.latestAuthoredAt
+            }
+            if lhs.commitCount != rhs.commitCount {
+                return lhs.commitCount > rhs.commitCount
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+
+        // 3. 原始提交保留供切换人员即时重算，避免每次筛选重复执行 Git。
+        return FavoriteRepositoriesReport(
+            repositoryCount: repositoryCount,
+            rangeStart: rangeStart,
+            rangeEnd: rangeEnd,
+            authors: authors,
+            commits: commits.sorted { lhs, rhs in
+                lhs.authoredAt == rhs.authoredAt
+                    ? lhs.id < rhs.id
+                    : lhs.authoredAt < rhs.authoredAt
+            }
+        )
+    }
+
+    /// 生成跨仓库稳定的同名提交人标识。
+    ///
+    /// - Parameter authorName: Git 提交记录中的规范作者姓名。
+    /// - Returns: 忽略大小写、音调符号和全半角差异的姓名标识。
+    private static func favoriteReportIdentityID(
+        for authorName: String
+    ) -> String {
+        authorName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(
+                options: [
+                    .caseInsensitive,
+                    .diacriticInsensitive,
+                    .widthInsensitive
+                ],
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            .lowercased()
+    }
+
+    /// 计算提交所属的 04:00 切日日期。
+    ///
+    /// - Parameters:
+    ///   - date: 真实提交时间。
+    ///   - calendar: 使用用户本地时区的日历。
+    /// - Returns: 该提交所属工作日的本地零点。
+    static func favoriteReportBusinessDate(
+        for date: Date,
+        calendar: Calendar
+    ) -> Date {
+        let startOfDay = calendar.startOfDay(for: date)
+        let hour = calendar.component(.hour, from: date)
+        guard hour < 4 else {
+            return startOfDay
+        }
+        return calendar.date(byAdding: .day, value: -1, to: startOfDay)!
+    }
+
+    /// 将真实时间转换为 04:00—次日 04:00 的连续小时数。
+    ///
+    /// - Parameters:
+    ///   - date: 真实提交时间。
+    ///   - calendar: 使用用户本地时区的日历。
+    /// - Returns: 当日为 4—24，次日凌晨为 24—28 的小数小时。
+    private static func favoriteReportChartHour(
+        for date: Date,
+        calendar: Calendar
+    ) -> Double {
+        let components = calendar.dateComponents(
+            [.hour, .minute, .second],
+            from: date
+        )
+        let hour = components.hour ?? 0
+        let adjustedHour = hour < 4 ? hour + 24 : hour
+        return Double(adjustedHour)
+            + Double(components.minute ?? 0) / 60
+            + Double(components.second ?? 0) / 3_600
     }
 
     /// 读取仓库由用户设置的窄栏关键字。
@@ -874,6 +1282,10 @@ final class AppViewModel: ObservableObject {
         if logDateFilter != .all {
             recomputeFilteredCommits()
         }
+        if isFavoriteReportPresented {
+            refreshFavoriteReport()
+            return
+        }
         guard let repository = selectedRepository,
               !isRunningCommand,
               !isScanning,
@@ -897,21 +1309,23 @@ final class AppViewModel: ObservableObject {
         runAndRefresh(arguments: ["fetch", "--all", "--prune"])
     }
 
-    /// 使用 rebase 拉取当前分支，避免自动产生合并提交。
+    /// 普通拉取使用合并策略，保留现有提交及分支合并历史。
     ///
     /// - Returns: 无返回值。
     func pullSelectedRepository() {
+        guard allowSynchronization() else { return }
         guard selectedRepository?.isDetached == false else {
             errorMessage = "当前处于 Detached HEAD，请先创建或切换到本地分支后再拉取。"
             return
         }
-        runAndRefresh(arguments: ["pull", "--rebase", "--autostash"])
+        runAndRefresh(arguments: GitSyncPolicy.pullArguments)
     }
 
     /// 推送当前分支；没有上游时使用仓库中明确可判断的首选远程。
     ///
     /// - Returns: 无返回值。
     func pushSelectedRepository() {
+        guard allowSynchronization() else { return }
         guard let repository = selectedRepository else {
             return
         }
@@ -922,7 +1336,7 @@ final class AppViewModel: ObservableObject {
         guard let arguments = currentPushArguments(for: repository) else {
             return
         }
-        runAndRefresh(arguments: arguments)
+        runAndRefresh(arguments: arguments, checkBranch: true)
     }
 
     /// 切换到指定本地分支。
@@ -959,7 +1373,7 @@ final class AppViewModel: ObservableObject {
         )
     }
 
-    /// 签出指定本地分支，并从其上游拉取最新提交。
+    /// 签出指定本地分支，并以合并策略从其上游拉取最新提交。
     ///
     /// - Parameter branch: 需要签出并更新的本地分支。
     /// - Returns: 无返回值。
@@ -967,10 +1381,11 @@ final class AppViewModel: ObservableObject {
         guard !branch.isRemote, !branch.isCurrent else {
             return
         }
+        guard allowSynchronization() else { return }
         runSequenceAndRefresh(
             argumentsSequence: [
                 ["switch", branch.name],
-                ["pull", "--rebase", "--autostash"]
+                GitSyncPolicy.pullArguments
             ]
         )
     }
@@ -1063,6 +1478,7 @@ final class AppViewModel: ObservableObject {
         guard !branch.isRemote else {
             return
         }
+        guard allowSynchronization() else { return }
         if branch.isCurrent {
             pullSelectedRepository()
             return
@@ -1089,6 +1505,7 @@ final class AppViewModel: ObservableObject {
         guard !branch.isRemote, let repository = selectedRepository else {
             return
         }
+        guard allowSynchronization() else { return }
         if branch.isCurrent {
             pushSelectedRepository()
             return
@@ -1399,10 +1816,10 @@ final class AppViewModel: ObservableObject {
         let ignoredPaths = changes.filter(\.isIgnored).map(\.path)
         var sequence: [[String]] = []
         if !regularPaths.isEmpty {
-            sequence.append(["add", "--"] + regularPaths)
+            sequence.append(["--literal-pathspecs", "add", "--"] + regularPaths)
         }
         if !ignoredPaths.isEmpty {
-            sequence.append(["add", "-f", "--"] + ignoredPaths)
+            sequence.append(["--literal-pathspecs", "add", "-f", "--"] + ignoredPaths)
         }
         runSequenceAndRefresh(argumentsSequence: sequence)
     }
@@ -1420,72 +1837,25 @@ final class AppViewModel: ObservableObject {
     /// - Parameter changes: 需要取消暂存的文件集合。
     /// - Returns: 无返回值。
     func unstage(_ changes: [WorkingTreeChange]) {
-        let paths = changes.filter(\.hasStagedChanges).map(\.path)
+        let paths = changes.filter(\.hasStagedChanges).flatMap(\.stagedPaths)
         guard !paths.isEmpty, let repository = selectedRepository else {
             return
         }
         let arguments = repository.hasCommits
-            ? ["restore", "--staged", "--"] + paths
-            : ["reset", "--"] + paths
+            ? ["--literal-pathspecs", "restore", "--staged", "--"] + paths
+            : ["--literal-pathspecs", "reset", "--"] + paths
         runAndRefresh(arguments: arguments)
     }
 
-    /// 放弃指定文件在目标区域中的修改。
-    ///
-    /// - Parameters:
-    ///   - change: 已由界面确认的文件变更。
-    ///   - scope: 用户执行撤销时选中的暂存区或工作区。
-    /// - Returns: 无返回值。
-    func discard(_ change: WorkingTreeChange, scope: ChangeDiffScope) {
-        // 1. 冲突状态不自动选边，避免撤销时覆盖用户的合并结果。
-        guard !change.isConflicted else {
-            // 冲突文件直接 restore 会报晦涩的 “needs merge” 错误；
-            // 选边覆盖又可能悄悄丢掉用户已完成的合并工作，改为明确提示。
-            errorMessage = "\(change.path) 处于合并冲突状态，请先解决冲突或使用 merge --abort 放弃合并。"
+    /// 按用户确认的范围回滚文件，执行前重新读取状态。
+    /// - Parameter candidate: 包含原仓库、文件及变更区域的确认请求。
+    /// - Returns: 无返回值。校验失败时保留工作区，并展示原因。
+    func discard(_ candidate: ChangeDiscardCandidate) {
+        guard selectedRepositoryID == candidate.repository.id else {
+            errorMessage = "仓库已切换，请重新选择要撤销的文件。"
             return
         }
-        // 2. 按未跟踪、忽略、暂存和未暂存四类状态生成精确命令。
-        let arguments: [String]
-        if change.isIgnored {
-            guard scope == .unstaged else {
-                errorMessage = "\(change.path) 不在暂存区，无法撤销暂存修改。"
-                return
-            }
-            // 忽略文件不在索引中，restore 会失败；必须用 clean -x 才能删除。
-            arguments = ["clean", "-f", "-d", "-x", "--", change.path]
-        } else if change.isUntracked {
-            guard scope == .unstaged else {
-                errorMessage = "\(change.path) 不在暂存区，无法撤销暂存修改。"
-                return
-            }
-            // -d 允许清理未跟踪的目录。
-            arguments = ["clean", "-f", "-d", "--", change.path]
-        } else if scope == .staged {
-            guard change.hasStagedChanges, let repository = selectedRepository else {
-                errorMessage = "\(change.path) 没有可撤销的暂存修改。"
-                return
-            }
-            if repository.hasCommits {
-                // 3. 已暂存修改以 HEAD 为唯一恢复源，确保索引与工作区一致。
-                // 同时恢复索引和工作区；重命名必须把原路径一起恢复。
-                var paths = [change.path]
-                if let originalPath = change.originalPath, originalPath != change.path {
-                    paths.append(originalPath)
-                }
-                arguments = ["restore", "--source=HEAD", "--staged", "--worktree", "--"] + paths
-            } else {
-                // 初始提交前没有 HEAD，已暂存内容只能从索引和工作区一并移除。
-                arguments = ["rm", "-r", "-f", "--", change.path]
-            }
-        } else {
-            guard change.hasUnstagedChanges else {
-                errorMessage = "\(change.path) 没有可撤销的工作区修改。"
-                return
-            }
-            arguments = ["restore", "--worktree", "--", change.path]
-        }
-        // 4. 仅执行通过状态校验的真实 Git 命令，并在完成后刷新界面。
-        runAndRefresh(arguments: arguments)
+        runAndRefresh(arguments: [], discard: candidate)
     }
 
     /// 暂存全部变更。
@@ -1543,7 +1913,7 @@ final class AppViewModel: ObservableObject {
             commitArguments += ["-m", message]
         }
         guard pushAfter, let repository = selectedRepository else {
-            runAndRefresh(arguments: commitArguments) { [weak self] in
+            runAndRefresh(arguments: commitArguments, checkBranch: true) { [weak self] in
                 self?.commitMessage = ""
             }
             return
@@ -1552,15 +1922,13 @@ final class AppViewModel: ObservableObject {
             errorMessage = "Detached HEAD 可以提交，但不能直接“提交并推送”；请先创建本地分支。"
             return
         }
-        guard var pushArguments = currentPushArguments(for: repository) else {
+        guard let pushArguments = currentPushArguments(for: repository) else {
             return
         }
-        if amend {
-            // 修正提交会改写已推送的历史，使用带保护的安全强推。
-            pushArguments.insert("--force-with-lease", at: 1)
-        }
+        // 普通推送失败时保留本地提交及原始错误，修正提交也不隐式强推。
         runSequenceAndRefresh(
             argumentsSequence: [commitArguments, pushArguments],
+            checkBranch: true,
             stepCompletion: { [weak self] index, _ in
                 if index == 0 {
                     self?.commitMessage = ""
@@ -1626,6 +1994,7 @@ final class AppViewModel: ObservableObject {
         commandTask?.cancel()
         detailsTask?.cancel()
         diffTask?.cancel()
+        favoriteReportTask?.cancel()
         externalRefreshTask?.cancel()
         repositoryEventRetryTask?.cancel()
         repositoryEventRetryTask = nil
@@ -1641,6 +2010,7 @@ final class AppViewModel: ObservableObject {
         logLoadGeneration &+= 1
         detailsLoadGeneration &+= 1
         workspaceLoadGeneration &+= 1
+        favoriteReportGeneration &+= 1
     }
 
     /// 清除当前提示。
@@ -1865,16 +2235,25 @@ final class AppViewModel: ObservableObject {
     private func currentPushArguments(
         for repository: RepositorySummary
     ) -> [String]? {
-        if repository.upstream != nil {
-            return ["push"]
-        }
-        guard let remote = repository.preferredPushRemote else {
+        // 1. 明确指定远程，不让隐式 refspec 同时更新其他分支或强制更新。
+        guard let remote = repository.pushRemote ?? repository.preferredPushRemote,
+              repository.remoteNames.contains(remote) else {
             errorMessage = repository.remoteNames.isEmpty
                 ? "当前仓库没有可用远程，请先通过 Git 配置远程。"
                 : "当前仓库有多个远程且没有 origin，请先在终端明确执行 git push -u <远程> <分支>。"
             return nil
         }
-        return ["push", "-u", remote, repository.currentBranch]
+        // 2. 首次发布才设置上游。已有上游时只接受 Git 可以解析的单个远程目标。
+        let source = "refs/heads/\(repository.currentBranch)"
+        guard repository.upstream != nil else {
+            return ["push", "-u", remote, "\(source):\(source)"]
+        }
+        let prefix = "refs/remotes/\(remote)/"
+        guard let ref = repository.pushTrackingRef, ref.hasPrefix(prefix), ref.count > prefix.count else {
+            errorMessage = "Git 无法唯一确定推送分支，请在终端明确指定远程和目标分支。"
+            return nil
+        }
+        return ["push", remote, "\(source):refs/heads/\(ref.dropFirst(prefix.count))"]
     }
 
     /// 生成指定非当前本地分支的安全推送参数。
@@ -1894,7 +2273,7 @@ final class AppViewModel: ObservableObject {
             return [
                 "push",
                 parts.remote,
-                "\(branch.name):\(parts.branch)"
+                "refs/heads/\(branch.name):refs/heads/\(parts.branch)"
             ]
         }
         guard let remote = repository.preferredPushRemote else {
@@ -1903,7 +2282,7 @@ final class AppViewModel: ObservableObject {
                 : "\(branch.name) 没有上游，且仓库存在多个候选远程，请在终端明确指定远程。"
             return nil
         }
-        return ["push", "-u", remote, "\(branch.name):\(branch.name)"]
+        return ["push", "-u", remote, "refs/heads/\(branch.name):refs/heads/\(branch.name)"]
     }
 
     /// 拆分远程分支的远程名与分支名。
@@ -1949,15 +2328,19 @@ final class AppViewModel: ObservableObject {
             }
         }
         do {
-            let loadedDetails = try await gitService.readDetails(
-                at: URL(fileURLWithPath: repository.path),
-                includeIgnored: showIgnoredChanges
-            )
+            // 1. 未选中期间外部工具可能已切换分支，不能沿用工作区扫描时的摘要。
+            let url = URL(fileURLWithPath: repository.path)
+            async let summaryTask = gitService.readSummary(at: url)
+            async let detailsTask = gitService.readDetails(at: url, includeIgnored: showIgnoredChanges)
+            let (summary, loadedDetails) = try await (summaryTask, detailsTask)
+            // 2. 摘要与详情只接受同一轮加载，避免跨仓库覆盖。
             guard !Task.isCancelled,
                   generation == detailsLoadGeneration,
                   selectedRepositoryID == repository.id else {
                 return
             }
+            guard let index = repositories.firstIndex(where: { $0.id == repository.id }) else { return }
+            repositories[index] = summary
             details = loadedDetails
             selectedBranchID = loadedDetails.localBranches.first(where: \.isCurrent)?.id
             if let firstChange = loadedDetails.changes.first {
@@ -2008,6 +2391,7 @@ final class AppViewModel: ObservableObject {
             guard selectedRepositoryID == repository.id else {
                 return
             }
+            let previousChange = selectedChange
             let hasScopedLog = logReferenceFilter != nil || !logPathFilter.isEmpty
             if hasScopedLog, let currentDetails = details {
                 // 日志处于范围模式时保留当前提交列表，避免先闪现全量日志
@@ -2037,8 +2421,10 @@ final class AppViewModel: ObservableObject {
             } else if selectedCommitID != nil && selectedCommit == nil {
                 selectedCommitID = nil
             }
-            if let selectedChangeID,
-               let currentChange = loadedDetails.changes.first(where: { $0.id == selectedChangeID }) {
+            // 同一路径优先匹配原状态项；暂存文件改变类型时才按路径迁移选择。
+            let nextChange = loadedDetails.changes.first { $0.id == selectedChangeID }
+                ?? loadedDetails.changes.first { $0.path == previousChange?.path }
+            if let currentChange = nextChange {
                 let preservedScope: ChangeDiffScope
                 if selectedChangeDiffScope == .staged && currentChange.hasStagedChanges {
                     preservedScope = .staged
@@ -2050,7 +2436,7 @@ final class AppViewModel: ObservableObject {
                 } else {
                     preservedScope = .unstaged
                 }
-                if preservedScope == selectedChangeDiffScope {
+                if preservedScope == selectedChangeDiffScope && currentChange.id == selectedChangeID {
                     // 选中文件与范围都未变化时静默重读 Diff，
                     // 避免每次文件事件都闪现“正在读取”占位符。
                     reloadSelectedDiffSilently(
@@ -2221,11 +2607,15 @@ final class AppViewModel: ObservableObject {
     /// 执行 Git 操作并刷新仓库。
     ///
     /// - Parameters:
-    ///   - arguments: Git 参数数组。
+    ///   - arguments: Git 参数数组。撤销操作由执行前校验生成参数。
+    ///   - discard: 可选的已确认撤销计划。
+    ///   - checkBranch: 是否绑定当前分支和提交。
     ///   - completion: 成功后执行的可选主线程回调。
     /// - Returns: 无返回值。
     private func runAndRefresh(
         arguments: [String],
+        discard: ChangeDiscardCandidate? = nil,
+        checkBranch: Bool = false,
         completion: (() -> Void)? = nil
     ) {
         guard let repository = selectedRepository else {
@@ -2242,9 +2632,19 @@ final class AppViewModel: ObservableObject {
         commandTask = Task {
             var operationError: String?
             do {
+                var command = arguments
+                if let discard {
+                    let url = URL(fileURLWithPath: repository.path)
+                    let summary = try await gitService.readSummary(at: url)
+                    let changes = try await GitService.readChanges(
+                        repositoryURL: url, includeIgnored: discard.change.isIgnored
+                    )
+                    command = try discard.arguments(current: summary, changes: changes)
+                }
                 let result = try await executeTrackedGitCommand(
-                    arguments: arguments,
-                    repository: repository
+                    arguments: command,
+                    repository: repository,
+                    expected: checkBranch ? repository : nil
                 )
                 // 用户可能已切换仓库，成功回调与提示都只能修改命令所属仓库的界面。
                 if selectedRepositoryID == repository.id {
@@ -2284,11 +2684,13 @@ final class AppViewModel: ObservableObject {
     ///
     /// - Parameters:
     ///   - argumentsSequence: 按执行顺序排列的 Git 参数数组。
+    ///   - checkBranch: 提交并推送时固定原始仓库和分支。
     ///   - stepCompletion: 每一步成功后执行的可选主线程回调。
     ///   - completion: 全部成功后执行的可选主线程回调。
     /// - Returns: 无返回值。
     private func runSequenceAndRefresh(
         argumentsSequence: [[String]],
+        checkBranch: Bool = false,
         stepCompletion: ((Int, GitCommandResult) -> Void)? = nil,
         completion: (() -> Void)? = nil
     ) {
@@ -2311,15 +2713,22 @@ final class AppViewModel: ObservableObject {
             var operationError: String?
             do {
                 var lastCommand = ""
+                var expected = checkBranch ? repository : nil
                 // 2. 严格按顺序执行命令，任一步失败立即停止。
                 for (index, arguments) in argumentsSequence.enumerated() {
                     let result = try await executeTrackedGitCommand(
                         arguments: arguments,
-                        repository: repository
+                        repository: repository,
+                        expected: expected
                     )
                     lastCommand = result.command
                     if selectedRepositoryID == repository.id {
                         stepCompletion?(index, result)
+                    }
+                    if checkBranch, arguments.first == "commit" {
+                        let current = try await gitService.readSummary(at: URL(fileURLWithPath: repository.path))
+                        try GitSyncPolicy.validateTarget(expected: repository, current: current, afterCommit: true)
+                        expected = current
                     }
                 }
                 // 3. 应用成功后的界面状态；用户已切换仓库时不再展示提示。
@@ -2340,16 +2749,28 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    /// 校验当前同步入口并展示具体阻止原因。
+    ///
+    /// - Returns: 未运行其他命令且没有冲突或未完成操作时返回 `true`。
+    private func allowSynchronization() -> Bool {
+        guard let reason = synchronizationBlockReason else { return true }
+        errorMessage = reason
+        return false
+    }
+
     /// 执行一条 Git 命令并同步维护终端中的运行状态。
     ///
     /// - Parameters:
     ///   - arguments: 不包含 Git 可执行文件本身的参数数组。
     ///   - repository: 命令作用的仓库。
+    ///   - expected: 需要在执行前复查的分支及提交快照。
     /// - Returns: Git 原始执行结果。
     private func executeTrackedGitCommand(
         arguments: [String],
-        repository: RepositorySummary
+        repository: RepositorySummary,
+        expected: RepositorySummary? = nil
     ) async throws -> GitCommandResult {
+        // 1. 记录用户操作，服务层将在实际执行前再次校验仓库状态。
         let entryID = beginTerminalCommand(
             command: gitService.formattedCommand(arguments: arguments),
             repository: repository
@@ -2357,15 +2778,17 @@ final class AppViewModel: ObservableObject {
         do {
             let result = try await gitService.runStreaming(
                 arguments: arguments,
-                at: URL(fileURLWithPath: repository.path)
+                at: URL(fileURLWithPath: repository.path),
+                expected: expected
             ) { [weak self] chunk in
                 Task { @MainActor [weak self] in
                     self?.appendTerminalOutput(id: entryID, chunk: chunk)
                 }
             }
+            // 2. 终端保留真实退出码和完整输出，不把应用校验伪装成 Git 退出码。
             completeTerminalCommand(id: entryID, result: result)
             guard result.exitCode == 0 else {
-                let message = result.standardError.trimmingCharacters(
+                let message = result.displayOutput.trimmingCharacters(
                     in: .whitespacesAndNewlines
                 )
                 throw GitLiteError.commandFailed(
@@ -2375,8 +2798,21 @@ final class AppViewModel: ObservableObject {
                         : message
                 )
             }
+            // 3. 自动暂存恢复冲突时 Git 可能返回零，仍须以真实冲突状态判断完成。
+            if arguments.first == "pull" {
+                let refreshedRepository = try await gitService.readSummary(
+                    at: URL(fileURLWithPath: repository.path)
+                )
+                if let warning = GitSyncPolicy.completionWarning(
+                    for: arguments,
+                    repository: refreshedRepository
+                ) {
+                    throw GitLiteError.operationBlocked(warning)
+                }
+            }
             return result
         } catch {
+            // 4. 失败立即交给上层停止后续步骤并刷新，绝不隐式重试或改写历史。
             failTerminalCommandIfNeeded(id: entryID, error: error)
             throw error
         }
